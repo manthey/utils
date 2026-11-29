@@ -111,7 +111,7 @@ brew trust mongodb/brew 2>/dev/null || true
 # state, so unlinking first avoids that.
 brew unlink node@24 >/dev/null 2>&1 || true
 brew install \
-    bash coreutils jq wget curl git \
+    bash bash-completion coreutils jq wget curl git \
     cmake ninja pkg-config ccache \
     readline sqlite3 xz zlib tcl-tk openssl@3 \
     libtiff openjpeg little-cms2 libffi \

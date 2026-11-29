@@ -360,6 +360,13 @@ cat > "$BINDIR/pidev.sh" <<'EOF'
 #!/usr/bin/env bash
 pi --mode json --model "$1" "$2" "${@:3}" | jq -c 'select(.type != "message_update")'
 EOF
+# Disable pi-loop-police's redundant re-read detector because it is broken
+LOOPPOLICE_CFG="$HOME/.pi/agent/npm/node_modules/pi-loop-police/extensions/loop-police.json"
+cat > "$LOOPPOLICE_CFG" <<'EOF'
+{
+  "REREAD_WINDOW": 0
+}
+EOF
 chmod +x "$BINDIR/pidev.sh"
 "$BINDIR/pidev.sh" x x --help 2>/dev/null >/dev/null
 

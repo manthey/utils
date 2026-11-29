@@ -45,6 +45,7 @@ RUN apt-get update && \
       mesa-utils \
       xvfb \
       # developer convenience \
+      bash-completion \
       bsdmainutils \
       bzip2 \
       dirmngr \
