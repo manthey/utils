@@ -343,11 +343,17 @@ EOF
 # pi install npm:@kylebrodeur/pi-model-discovery
 pi install git:github.com/manthey/pi-model-discovery@dist
 pi install npm:@alexleekt/pi-bump
-pi install npm:@badliveware/pi-compaction-continue
 pi install npm:pi-loop-police
 # in testing, context-mode allows more models to succeed
 pi install npm:context-mode
 pi install npm:@richardgill/pi-up-history
+# pi install npm:@badliveware/pi-compaction-continue is stale, so get master
+CC_REPO="$HOME/vendor/badliveware-pi"
+CC_SRC="$CC_REPO/agent/extensions/public/compaction-continue"
+rm -rf "$CC_REPO"
+git clone --depth 1 --branch main https://github.com/BadLiveware/pi "$CC_REPO"
+pi remove npm:@badliveware/pi-compaction-continue >/dev/null 2>&1 || true
+pi install "$CC_SRC"
 PI_OFFLINE=0 pi update --extensions
 UPHIST_TS="$HOME/.pi/agent/npm/node_modules/@richardgill/pi-up-history/src/extension.ts"
 sed 's/DEFAULT_MAX_PROMPTS = 30;/DEFAULT_MAX_PROMPTS = 300;/g' "$UPHIST_TS" > "$UPHIST_TS.tmp" &&

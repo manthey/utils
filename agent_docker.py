@@ -652,7 +652,7 @@ def main():  # noqa
                         try:
                             with open(full_path, 'rb') as fobj:
                                 tf.addfile(info, fobj)
-                        except PermissionError:
+                        except (PermissionError, OSError):
                             print(f'Permission error: {full_path}; skipping')
                     for dirname in dirs:
                         full_path = os.path.join(dirpath, dirname)
