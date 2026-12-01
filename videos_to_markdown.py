@@ -189,7 +189,7 @@ def build_overviews(
     filepath: Path, args, ffmpeg_bin: str, duration: float,
 ) -> tuple[list[tuple[float, float, str]], int]:
     if not args.montage:
-        return []
+        return [], 0
     interval = args.montage_interval if args.montage_interval > 0 else max(duration, 1.0)
     count = args.montage_grid * args.montage_grid
     cell_size = args.montage_max_size // args.montage_grid
@@ -208,14 +208,16 @@ def build_overviews(
             text, tokens = describe_sequence(
                 url=args.url, api_key=args.api_key, model=args.model,
                 frames_b64=[montage_b64], times=ts, system=args.system,
-                user=args.montage_prompt)
+                user=args.montage_prompt,
+                options={'max_tokens': args.montage_max_tokens}
+                if args.montage_max_tokens > 0 else None)
             max_tokens = max(tokens, max_tokens)
             logger.debug(text)
             overviews.append((start, end, text))
         start = end
         if not duration:
             break
-    return overviews, tokens
+    return overviews, max_tokens
 
 
 def overview_for(overviews: list[tuple[float, float, str]], timestamp: float) -> str | None:
@@ -296,13 +298,15 @@ def process_file(filepath: Path, args, ffmpeg_bin: str) -> str:
         frames_b64 = [to_base64(data) for _, data in frames]
         segment_transcript = transcript_for_segment(transcript, start, end)
         prompt = args.user
-        logger.info('Describing segment %s to %s',
-                    format_timestamp(start), format_timestamp(end))
+        logger.info('Describing segment %s to %s of %s',
+                    format_timestamp(start), format_timestamp(end), format_timestamp(duration))
         description, tokens = describe_sequence(
             url=args.url, api_key=args.api_key, model=args.model,
             frames_b64=frames_b64, times=seq_ts, system=args.system,
             user=prompt, overview=overview, previous=previous_description,
-            transcript=segment_transcript)
+            transcript=segment_transcript,
+            options={'max_tokens': args.frames_max_tokens}
+            if args.frames_max_tokens > 0 else None)
         max_tokens = max(tokens, max_tokens)
         logger.debug(description)
         label = ' (Initial State)' if idx == 0 else ''
@@ -429,6 +433,14 @@ def main():
         help='Longest side in pixels for analysis frames, 0 keeps original. '
         'Default %(default)s.')
     parser.add_argument(
+        '--frames-max-tokens', type=int, default=1280,
+        help='Maximum tokens generated for each segment description, 0 for '
+        'no limit.  Each segment request includes the montage description, '
+        'the previous segment description, and its own response, so with '
+        'the default montage and frame settings 2 * this plus '
+        '--montage-max-tokens should stay below the model context minus '
+        'about 7500 tokens.  Default %(default)s.')
+    parser.add_argument(
         '--montage', action=argparse.BooleanOptionalAction, default=True,
         help='Build a montage overview to provide global context. Default '
         'enabled.')
@@ -440,6 +452,11 @@ def main():
         '--montage-max-size', type=int, default=1280,
         help='Longest side in pixels of the composited montage. Default '
         '%(default)s.')
+    parser.add_argument(
+        '--montage-max-tokens', type=int, default=2048,
+        help='Maximum tokens generated for each montage description, 0 for '
+        'no limit.  This prevents a repetitive response from overflowing '
+        'the context of later segment requests.  Default %(default)s.')
     parser.add_argument(
         '--montage-interval', type=float, default=0.0,
         help='Seconds covered by each montage, 0 uses one montage for the '
