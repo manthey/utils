@@ -12,7 +12,9 @@
 """Discover, rank, and download scientific papers from multiple academic archives."""
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import logging
 import re
@@ -33,6 +35,9 @@ from ratelimit import limits, sleep_and_retry
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+# paperscraper installs a stdout handler on the root logger at import time;
+# don't let our own messages be duplicated through it.
+logger.propagate = False
 logging.getLogger('paperscraper.load_dumps').setLevel(logging.WARNING + 1)
 logging.getLogger('paperscraper.pdf.fallbacks').setLevel(logging.CRITICAL)
 logging.getLogger('paperscraper.pdf.pdf').setLevel(logging.CRITICAL)
@@ -1013,6 +1018,62 @@ BACKEND_REGISTRY: dict[str, type[ArchiveBackend]] = {
 }
 
 
+def is_pdf_file(path: Path) -> bool:
+    """Return True if ``path`` exists and starts with a PDF header.
+
+    Publishers frequently answer a PDF request with an HTML landing or
+    access-denied page; those must not count as downloads.
+    """
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(1024)
+    except OSError:
+        return False
+    return b'%PDF' in head
+
+
+@contextlib.contextmanager
+def capture_library_output(label: str):
+    """Capture stdout/stderr chatter from the download libraries.
+
+    pypaperretriever and pymupdf print progress directly to stdout.  The
+    captured text is re-emitted at INFO level, so it only appears with -v.
+    """
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            yield
+    finally:
+        # paperscraper calls logging.basicConfig(stream=sys.stdout) at import
+        # time, which would leave a root handler bound to our buffer.
+        for handler in list(logging.root.handlers):
+            if getattr(handler, 'stream', None) is buf:
+                logging.root.removeHandler(handler)
+        for line in buf.getvalue().splitlines():
+            if line.strip():
+                logger.info('[%s] %s', label, line.rstrip())
+
+
+@contextlib.contextmanager
+def requests_default_timeout(seconds: float):
+    """Give ``requests.get`` a timeout when the caller doesn't pass one.
+
+    pypaperretriever's HTTP client calls ``requests.get`` without a timeout,
+    so a stalled publisher connection hangs the whole run indefinitely.
+    """
+    original_get = requests.get
+
+    def get_with_timeout(url, **kwargs):
+        kwargs.setdefault('timeout', seconds)
+        return original_get(url, **kwargs)
+
+    requests.get = get_with_timeout
+    try:
+        yield
+    finally:
+        requests.get = original_get
+
+
 class PaperDownloader:
     def __init__(
         self,
@@ -1046,16 +1107,19 @@ class PaperDownloader:
         normalized = normalize_doi(doi) or doi
         safe_doi = ''.join(c if c.isalnum() or c in '._-' else '_' for c in normalized)
         filepath = self.download_dir / f'{safe_doi}.pdf'
-        if filepath.exists() and filepath.stat().st_size > 1000:
-            return True, str(filepath), None
+        if filepath.exists():
+            if is_pdf_file(filepath) and filepath.stat().st_size > 1000:
+                return True, str(filepath), None
+            logger.info('removing existing non-PDF file %s', filepath)
+            filepath.unlink()
         success, error = self.download_via_paperscraper(normalized, filepath)
         if success:
             return True, str(filepath), None
-        logger.debug('paperscraper download failed for %s: %s', normalized, error)
+        logger.info('paperscraper download failed for %s: %s', normalized, error)
         success, error = self.download_via_pypaperretriever(normalized, filepath)
         if success:
             return True, str(filepath), None
-        logger.debug('pypaperretriever download failed for %s: %s', normalized, error)
+        logger.info('pypaperretriever download failed for %s: %s', normalized, error)
         return False, None, 'all download methods exhausted'
 
     def download(self, paper: Paper) -> tuple[bool, str | None, str | None]:
@@ -1065,21 +1129,24 @@ class PaperDownloader:
         filename = f'{safe_title}.pdf'
         filepath = self.download_dir / filename
         if filepath.exists():
-            return True, str(filepath), None
+            if is_pdf_file(filepath):
+                return True, str(filepath), None
+            logger.info('removing existing non-PDF file %s', filepath)
+            filepath.unlink()
         if paper.pdf_url:
             success, error = self.download_from_url(paper.pdf_url, filepath)
             if success:
                 return True, str(filepath), None
-            logger.debug('direct pdf_url download failed for %s: %s', paper.title[:60], error)
+            logger.info('direct pdf_url download failed for %s: %s', paper.title[:60], error)
         if paper.doi:
             success, error = self.download_via_paperscraper(paper.doi, filepath)
             if success:
                 return True, str(filepath), None
-            logger.debug('paperscraper download failed for %s: %s', paper.title[:60], error)
+            logger.info('paperscraper download failed for %s: %s', paper.title[:60], error)
             success, error = self.download_via_pypaperretriever(paper.doi, filepath)
             if success:
                 return True, str(filepath), None
-            logger.debug('pypaperretriever download failed for %s: %s', paper.title[:60], error)
+            logger.info('pypaperretriever download failed for %s: %s', paper.title[:60], error)
         return False, None, 'all download methods exhausted'
 
     def download_from_url(self, url: str, filepath: Path) -> tuple[bool, str | None]:
@@ -1096,6 +1163,9 @@ class PaperDownloader:
             if filepath.stat().st_size < 1000:
                 filepath.unlink(missing_ok=True)
                 return False, 'downloaded file too small'
+            if not is_pdf_file(filepath):
+                filepath.unlink(missing_ok=True)
+                return False, 'downloaded file is not a PDF (probably an HTML page)'
             return True, None
         except Exception as exc:
             filepath.unlink(missing_ok=True)
@@ -1103,10 +1173,14 @@ class PaperDownloader:
 
     def download_via_paperscraper(self, doi: str, filepath: Path) -> tuple[bool, str | None]:
         try:
-            from paperscraper.pdf import save_pdf
-            result = save_pdf({'doi': doi}, filepath=str(filepath))
+            with capture_library_output('paperscraper'):
+                from paperscraper.pdf import save_pdf
+                result = save_pdf({'doi': doi}, filepath=str(filepath))
             if result and filepath.exists() and filepath.stat().st_size > 1000:
-                return True, None
+                if is_pdf_file(filepath):
+                    return True, None
+                filepath.unlink(missing_ok=True)
+                return False, 'downloaded file is not a PDF (probably an HTML page)'
             filepath.unlink(missing_ok=True)
             return False, 'save_pdf returned falsy or file too small'
         except Exception as exc:
@@ -1116,25 +1190,27 @@ class PaperDownloader:
     def download_via_pypaperretriever(self, doi: str, filepath: Path) -> tuple[bool, str | None]:
         import tempfile
         try:
-            from pypaperretriever import PaperRetriever
-
             # PaperRetriever creates doi-* subdirectories next to the download
             # directory. Run it in a temporary directory so those are always
             # cleaned up, then move the produced PDF into place.
             with tempfile.TemporaryDirectory(prefix='paper_search_') as staging:
                 staging_dir = Path(staging)
-                retriever = PaperRetriever(
-                    email=self.email,
-                    doi=doi,
-                    download_directory=str(staging_dir),
-                    allow_scihub=self.allow_scihub,
-                )
-                retriever.download()
+                with capture_library_output('pypaperretriever'), requests_default_timeout(60):
+                    from pypaperretriever import PaperRetriever
+
+                    retriever = PaperRetriever(
+                        email=self.email,
+                        doi=doi,
+                        download_directory=str(staging_dir),
+                        allow_scihub=self.allow_scihub,
+                    )
+                    retriever.download()
                 candidates = [
-                    p for p in staging_dir.rglob('*.pdf') if p.is_file()
+                    p for p in staging_dir.rglob('*.pdf')
+                    if p.is_file() and is_pdf_file(p)
                 ]
                 if not candidates:
-                    return False, 'pypaperretriever did not produce a valid file'
+                    return False, 'pypaperretriever did not produce a valid PDF'
                 candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
                 chosen = candidates[0]
                 if chosen.stat().st_size < 1000:
@@ -1332,13 +1408,15 @@ def download_top_l(
             pdf_url=meta.get('pdf_url'),
             relevance_score=meta.get('relevance_score', 0.0),
         )
-        logger.debug('  downloading: %s', paper.title[:60])
+        logger.info('downloading: %s', paper.title[:60])
         success, pdf_path, error = downloader.download(paper)
         db.mark_downloaded(row['identity'], pdf_path or '', success, error)
         if success:
-            print(f'downloaded: {pdf_path}')
+            print(f'downloaded: {paper.doi or paper.title[:80]} -> {pdf_path}')
+        elif error == 'all download methods exhausted':
+            print(f'unavailable: {paper.doi or paper.title[:80]}')
         else:
-            logger.debug('    failed: %s', error)
+            print(f'failed: {paper.doi or paper.title[:80]}: {error}')
         if not downloader.has_disk_space():
             logger.warning('disk space reserve reached; stopping downloads')
             break
@@ -1359,14 +1437,17 @@ def download_wanted_dois(db: PaperDatabase, downloader: PaperDownloader):
         if not downloader.has_disk_space():
             logger.warning('disk space reserve reached; stopping downloads')
             break
-        logger.debug('  downloading wanted DOI: %s', doi)
+        logger.info('downloading wanted DOI: %s', doi)
         success, pdf_path, error = downloader.download_by_doi(doi)
         if success:
-            print(f'downloaded {doi} -> {pdf_path}')
+            print(f'downloaded: {doi} -> {pdf_path}')
             db.mark_wanted_resolved(doi, pdf_path)
         else:
             db.mark_wanted_attempt(doi, error)
-            logger.debug('    failed for %s: %s', doi, error)
+            if error == 'all download methods exhausted':
+                print(f'unavailable: {doi}')
+            else:
+                print(f'failed: {doi}: {error}')
 
 
 def cmd_search(args, config):
