@@ -103,12 +103,16 @@ RUN apt-get update && \
     find / -xdev -name __pycache__ -type d -exec rm -r {} \+ && \
     rm -rf /etc/ssh/ssh_host* && \
     rm -rf /usr/share/vim/vim91/doc/* /usr/share/vim/vim91/tutor/* /usr/share/doc && \
-    curl --retry 5 -sSL "https://github.com/universal-ctags/ctags-nightly-build/releases/download/$(curl --retry 5 -s https://api.github.com/repos/universal-ctags/ctags-nightly-build/releases/latest | grep '"tag_name"' | head -1 | cut -d '"' -f 4)/uctags-$(curl --retry 5 -s https://api.github.com/repos/universal-ctags/ctags-nightly-build/releases/latest | grep '"tag_name"' | head -1 | cut -d '"' -f 4 | cut -d '+' -f 1)-$(uname -m | sed 's/x86_64/linux-x86_64/;s/aarch64/linux-aarch64/').deb" -o /tmp/uctags.deb && \
+    UCTAGS_TAG=$(curl -fsSIL --retry 5 -o /dev/null -w '%{url_effective}' https://github.com/universal-ctags/ctags-nightly-build/releases/latest | sed 's#.*/tag/##') && \
+    test -n "$UCTAGS_TAG" && \
+    curl -fsSL --retry 5 --retry-all-errors "https://github.com/universal-ctags/ctags-nightly-build/releases/download/${UCTAGS_TAG}/uctags-${UCTAGS_TAG%%+*}-$(uname -m | sed 's/x86_64/linux-x86_64/;s/aarch64/linux-aarch64/').deb" -o /tmp/uctags.deb && \
+    dpkg-deb --info /tmp/uctags.deb >/dev/null && \
     dpkg --force-architecture -i /tmp/uctags.deb && \
     rm /tmp/uctags.deb && \
     mkdir -p /usr/libexec/docker/cli-plugins && \
-    BUILDX_LATEST=$(curl -s https://api.github.com/repos/docker/buildx/releases/latest | grep '"tag_name"' | cut -d '"' -f 4) && \
-    curl -fsSL "https://github.com/docker/buildx/releases/download/${BUILDX_LATEST}/buildx-${BUILDX_LATEST}.linux-$(dpkg --print-architecture)" -o /usr/libexec/docker/cli-plugins/docker-buildx && \
+    BUILDX_LATEST=$(curl -fsSIL --retry 5 -o /dev/null -w '%{url_effective}' https://github.com/docker/buildx/releases/latest | sed 's#.*/tag/##') && \
+    test -n "$BUILDX_LATEST" && \
+    curl -fsSL --retry 5 --retry-all-errors "https://github.com/docker/buildx/releases/download/${BUILDX_LATEST}/buildx-${BUILDX_LATEST}.linux-$(dpkg --print-architecture)" -o /usr/libexec/docker/cli-plugins/docker-buildx && \
     chmod +x /usr/libexec/docker/cli-plugins/docker-buildx && \
     curl -fsSL "https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-$(uname -m | sed 's/aarch64/arm64/')" -o /usr/local/bin/hadolint && \
     chmod +x /usr/local/bin/hadolint && \
