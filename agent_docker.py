@@ -112,7 +112,7 @@ def rename_if_exists(docker_cmd, container_name):
             return parts[0]
 
 
-def get_mount_args(is_windows, more=None):
+def get_mount_args(docker_cmd, more=None):
     mounts = [{
         'src': [os.path.expanduser('~/.vimrc'), os.path.expanduser('~/_vimrc')],
         'dst': '/home/ubuntu/.vimrc',
@@ -143,9 +143,11 @@ def get_mount_args(is_windows, more=None):
         if not len(paths):
             continue
         path = paths[0]
-        if is_windows and path[1] == ':':
-            path = '/mnt/' + path[0].lower() + '/' + path[2:].replace('\\', '/')
-        if ':' not in path:
+        drive = path[1:2] == ':'
+        if drive and docker_cmd[0] == 'wsl':
+            path = '/mnt/' + path[0].lower() + '/' + path[2:].replace('\\', '/').lstrip('/')
+            drive = False
+        if ':' not in (path[2:] if drive else path):
             args.extend(['-v', f'{path}:{mount["dst"]}:{mount["mode"]}'])
     return args
 
@@ -609,7 +611,7 @@ def main():  # noqa
         if args.gpu:
             other_opts.extend(['--gpus', 'all'])
         if args.local:
-            other_opts.extend(get_mount_args(is_windows, args.mount))
+            other_opts.extend(get_mount_args(docker_cmd, args.mount))
         if args.docker:
             other_opts.extend(['-v', '/var/run/docker.sock:/var/run/docker.sock'])
         if args.ssh:
