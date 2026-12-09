@@ -228,15 +228,16 @@ cat >"$HOME/.local/bin/start_services.sh" <<EOF
 # Start the test services the docker image provides (redis, mongo,
 # rabbitmq, memcached).
 BREW="\${BREW:-$BREW_PREFIX}"
+TMP="\${TMPDIR:-/tmp}"
 pkill -x redis-server 2>/dev/null || true
 pkill -x mongod 2>/dev/null || true
 pkill -f rabbitmq-server 2>/dev/null || true
 pkill -x memcached 2>/dev/null || true
 sleep 1
-"\$BREW/opt/redis/bin/redis-server" --bind 0.0.0.0 --daemonize yes
-rm -rf /tmp/db && mkdir -p /tmp/db
+"\$BREW/opt/redis/bin/redis-server" --bind 0.0.0.0 --dir "\$TMP" --daemonize yes
+rm -rf "\$TMP/db" && mkdir -p "\$TMP/db"
 "\$BREW/opt/mongodb-community/bin/mongod" --noauth --bind_ip_all \
-    --dbpath=/tmp/db --fork --logpath /tmp/mongo.log
+    --dbpath="\$TMP/db" --fork --logpath "\$TMP/mongo.log"
 "\$BREW/opt/rabbitmq/sbin/rabbitmq-server" -detached
 "\$BREW/opt/memcached/bin/memcached" -d
 echo "services started"

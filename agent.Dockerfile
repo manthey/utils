@@ -213,12 +213,13 @@ while ss -tuln | grep -q ":6379 "; do sleep 1; done
 while ss -tuln | grep -q ":27017 "; do sleep 1; done
 while ss -tuln | grep -q ":5672 "; do sleep 1; done
 while ss -tuln | grep -q ":11211 "; do sleep 1; done
-nohup redis-server --bind 0.0.0.0 >/tmp/redis.log 2>&1 &
-rm -rf /tmp/db
-mkdir -p /tmp/db
-nohup mongod --noauth --bind_ip_all --dbpath=/tmp/db >/tmp/mongo.log 2>&1 &
-nohup rabbitmq-server >/tmp/rabbitmq.log 2>&1 &
-nohup memcached -d >/tmp/memcached.log 2>&1 &
+TMP="${TMPDIR:-/tmp}"
+nohup redis-server --bind 0.0.0.0 --dir "$TMP" >"$TMP/redis.log" 2>&1 &
+rm -rf "$TMP/db"
+mkdir -p "$TMP/db"
+nohup mongod --noauth --bind_ip_all --dbpath="$TMP/db" >"$TMP/mongo.log" 2>&1 &
+nohup rabbitmq-server >"$TMP/rabbitmq.log" 2>&1 &
+nohup memcached -d >"$TMP/memcached.log" 2>&1 &
 EOF
 
 RUN chmod a+x /home/ubuntu/.local/bin/start_services.sh

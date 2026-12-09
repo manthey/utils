@@ -348,7 +348,7 @@ pi install npm:pi-loop-police
 pi install npm:context-mode
 pi install npm:@richardgill/pi-up-history
 # pi install npm:@badliveware/pi-compaction-continue is stale, so get master
-CC_REPO="$HOME/vendor/badliveware-pi"
+CC_REPO="$HOME/.pi/vendor/badliveware-pi"
 CC_SRC="$CC_REPO/agent/extensions/public/compaction-continue"
 rm -rf "$CC_REPO"
 git clone --depth 1 --branch main https://github.com/BadLiveware/pi "$CC_REPO"
