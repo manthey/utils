@@ -129,7 +129,7 @@ Invoke-Checked 'node' {
 }
 
 # --- single-file tools
-Invoke-Checked 'uv, jq, ripgrep, fd, hyperfine, zstd, hadolint, psmux' {
+Invoke-Checked 'uv, jq, ripgrep, fd, hyperfine, zstd, psmux' {
     $bin = Join-Path $script:Tools 'bin'
     $asset = Get-GitHubAsset 'astral-sh/uv' '^uv-x86_64-pc-windows-msvc\.zip$'
     Expand-Zip (Get-File $asset.Url 'uv.zip') (Join-Path $dl 'uv')
@@ -160,10 +160,6 @@ Invoke-Checked 'uv, jq, ripgrep, fd, hyperfine, zstd, hadolint, psmux' {
     Expand-Zip (Get-File $asset.Url 'zstd.zip') (Join-Path $dl 'zstd')
     Copy-Item (Find-File (Join-Path $dl 'zstd') 'zstd.exe') $bin -Force
     $script:versions += "zstd: $($asset.Tag)"
-
-    $asset = Get-GitHubAsset 'hadolint/hadolint' '^hadolint-Windows-x86_64\.exe$'
-    Copy-Item (Get-File $asset.Url 'hadolint.exe') (Join-Path $bin 'hadolint.exe') -Force
-    $script:versions += "hadolint: $($asset.Tag)"
 
     # psmux: native tmux for Windows (Rust).  The release zip already ships
     # psmux, pmux and tmux; when a release only ships psmux.exe, expose it

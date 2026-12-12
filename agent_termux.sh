@@ -830,9 +830,11 @@ provision)
             bc file gdb hyperfine parallel strace sqlite tree xxd zip zstd &&
         git config --global user.name "Container" &&
         git config --global user.email "container@example.com" &&
-        curl -fsSL "https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-$(uname -m | sed "s/aarch64/arm64/")" -o "$PREFIX/bin/hadolint" &&
-        chmod +x "$PREFIX/bin/hadolint" &&
         bash ~/install_pi.sh &&
+        { grep -qF "export SKIP=" "$PREFIX/etc/bash.bashrc" ||
+            printf "%s\n" "# pre-commit hooks without Android wheels" \
+                "export SKIP=\"\${SKIP:+\$SKIP,}ruff,hadolint\"" \
+                >>"$PREFIX/etc/bash.bashrc"; } &&
         ssh-keygen -A >/dev/null &&
         rm -f ~/install_pi.sh
     ' >>"$LOG_DIR/$BASE_NAME.log" 2>&1 ||

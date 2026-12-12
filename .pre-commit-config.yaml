@@ -89,7 +89,8 @@ repos:
       - id: yamlfix
         args: [-c, pyproject.toml]
         exclude: model_card.yaml
-  - repo: local
+  - repo: https://github.com/shenxianpeng/hadolint-pre-commit
+    rev: v2.16.1.0
     hooks:
       - id: hadolint
         args:
@@ -111,28 +112,6 @@ repos:
           - SC2046
           - --ignore
           - SC2086
-        name: hadolint (local binary, docker fallback)
-        description: Run hadolint via local binary if present, docker fallback; skip
-          when neither is available
-        entry: |-
-          python3 -c "import os, shutil, subprocess, sys
-          a = sys.argv[1:]  # pre-commit merges config args + filenames here
-          fl = [f for f in a if not os.path.isfile(f)]
-          fs = [f for f in a if os.path.isfile(f)]
-          if not fs:
-            sys.exit(0)
-          h = shutil.which('hadolint')
-          if h:
-            cmd = [h] + fl + ['--'] + fs
-            sys.exit(subprocess.run(cmd).returncode)
-          d = shutil.which('docker')
-          if not d:
-            print('hadolint: neither hadolint nor docker found on PATH, skipping.', file=sys.stderr)
-            sys.exit(0)
-          cmd = [d, 'run', '--rm', '-v', f'{os.getcwd()}:/work', '-i', '--entrypoint', 'hadolint', 'ghcr.io/hadolint/hadolint'] + fl + ['--'] + fs
-          sys.exit(subprocess.run(cmd).returncode)"
-        language: system
-        types_or: [dockerfile]
   - repo: https://github.com/manthey/agent-reformat
     rev: v1.0.39
     hooks:

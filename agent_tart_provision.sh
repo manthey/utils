@@ -117,7 +117,7 @@ brew install \
     libtiff openjpeg little-cms2 libffi \
     autoconf automake libtool \
     ripgrep fd vim tmux less pandoc imagemagick libmagic optipng xmlstarlet \
-    shellcheck hadolint universal-ctags \
+    shellcheck universal-ctags \
     hyperfine tree parallel zstd \
     redis memcached rabbitmq mongodb-community
 brew unlink node >/dev/null 2>&1 || true
