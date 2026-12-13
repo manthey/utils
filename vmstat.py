@@ -1,8 +1,4 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.10"
-# dependencies = ["psutil>=5.9"]
-# ///
+#!/usr/bin/env python3
 """Cross-platform vmstat work-alike for Linux, macOS and Windows.
 
 The columns mirror procps vmstat. Where a platform has no exact equivalent,
@@ -99,6 +95,7 @@ import platform
 import shutil
 import sys
 import time
+from types import SimpleNamespace
 
 import psutil
 
@@ -358,6 +355,15 @@ class MacStats:
         return running, self.csw_total
 
 
+def readable(path):
+    """Whether the file can be opened; Android hides parts of /proc from apps."""
+    try:
+        with open(path, 'rb'):
+            return True
+    except OSError:
+        return False
+
+
 def read_proc(path):
     """Parse 'key value ...' lines from a /proc file, keeping the first number."""
     values = {}
@@ -414,11 +420,63 @@ def steal_possible():
     return getattr(psutil.cpu_times(), 'steal', 0) > 0
 
 
+class Sysinfo:
+    """sysinfo(2): load average, uptime and swap where /proc is hidden."""
+
+    def __init__(self):
+        import ctypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [
+                ('uptime', ctypes.c_long),
+                ('loads', ctypes.c_ulong * 3),
+                ('totalram', ctypes.c_ulong),
+                ('freeram', ctypes.c_ulong),
+                ('sharedram', ctypes.c_ulong),
+                ('bufferram', ctypes.c_ulong),
+                ('totalswap', ctypes.c_ulong),
+                ('freeswap', ctypes.c_ulong),
+                ('procs', ctypes.c_ushort),
+                ('pad', ctypes.c_ushort),
+                ('totalhigh', ctypes.c_ulong),
+                ('freehigh', ctypes.c_ulong),
+                ('mem_unit', ctypes.c_uint),
+            ]
+
+        self.ctypes = ctypes
+        self.info = Info()
+        self.syscall = ctypes.CDLL(None).sysinfo
+
+    def read(self):
+        """(1-minute load average, uptime in seconds, used swap in bytes)."""
+        if self.syscall(self.ctypes.byref(self.info)):
+            raise OSError('sysinfo failed')
+        unit = self.info.mem_unit or 1
+        return (
+            self.info.loads[0] / 65536,
+            self.info.uptime,
+            max(self.info.totalswap - self.info.freeswap, 0) * unit,
+        )
+
+
 class Sampler:
     def __init__(self):
         self.system = platform.system()
+        if self.system == 'Android':
+            # CPython reports 'Android'; everything below is a Linux kernel.
+            self.system = 'Linux'
         self.page_kib = mmap.PAGESIZE / 1024
-        self.has_steal = self.system == 'Linux' and steal_possible()
+        self.restricted = self.system == 'Linux' and not readable('/proc/stat')
+        self.has_steal = self.system == 'Linux' and not self.restricted and steal_possible()
+        self.sysinfo = None
+        self.boot = time.time()
+        if self.restricted:
+            try:
+                self.sysinfo = Sysinfo()
+            except (OSError, AttributeError):
+                self.sysinfo = None
+            else:
+                self.boot = time.time() - self.sysinfo.read()[1]
         self.pdh = None
         self.mac = None
         if self.system == 'Darwin':
@@ -521,6 +579,8 @@ class Sampler:
 
     def sample(self):
         now = time.time()
+        if self.restricted:
+            return self.restricted_sample(now)
         pdh = self.pdh.read() if self.pdh else {}
         vm = psutil.virtual_memory()
         swap = psutil.swap_memory()
@@ -584,11 +644,74 @@ class Sampler:
             **self.extended(pdh, mac_vm),
         )
 
+    def restricted_sample(self, now):
+        """Sample what Android allows: /proc/meminfo and the sysinfo syscall."""
+        si = None
+        if self.sysinfo is not None:
+            try:
+                si = self.sysinfo.read()
+            except OSError:
+                pass
+        meminfo = read_proc('/proc/meminfo')
+
+        def size(key):
+            return None if key not in meminfo else meminfo[key] * 1024
+
+        cached = meminfo.get('Cached:')
+        if 'SwapTotal:' in meminfo:
+            swap_used = (meminfo['SwapTotal:'] - meminfo.get('SwapFree:', 0)) * 1024
+        elif si is not None:
+            swap_used = si[2]
+        else:
+            swap_used = None
+        return Sample(
+            time=now,
+            running=round(si[0]) if si is not None else None,
+            blocked=None,
+            swap_used=swap_used,
+            free=size('MemFree:'),
+            buff=size('Buffers:'),
+            cache=None if cached is None else (cached + meminfo.get('SReclaimable', 0)) * 1024,
+            active=size('Active:'),
+            inactive=size('Inactive:'),
+            swap_in=None,
+            swap_out=None,
+            block_in=None,
+            block_out=None,
+            interrupts=None,
+            ctx_switches=None,
+            forks=None,
+            cpu={'us': None, 'sy': None, 'id': None, 'wa': None, 'st': None, 'total': 0.0},
+            committed=size('Committed_AS:'),
+            commit_limit=size('CommitLimit:'),
+        )
+
+    def swap_memory(self):
+        """Swap totals; /proc/vmstat is hidden on Android."""
+        if not self.restricted:
+            return psutil.swap_memory()
+        meminfo = read_proc('/proc/meminfo')
+        total = meminfo.get('SwapTotal:', 0) * 1024
+        free = meminfo.get('SwapFree:', 0) * 1024
+        return SimpleNamespace(total=total, used=max(total - free, 0), free=free)
+
+    def cpu_times(self):
+        """CPU tick totals as a dict; empty on Android."""
+        if self.restricted:
+            return {}
+        return psutil.cpu_times()._asdict()
+
+    def boot_time(self):
+        """Boot time as a Unix timestamp."""
+        if self.restricted:
+            return self.boot
+        return psutil.boot_time()
+
     def boot_baseline(self, sample):
         """A zeroed sample at boot time, so the first report is since-boot averages."""
         zeroed = {name: (None if getattr(sample, name) is None else 0) for name in CUMULATIVE}
         cpu = {key: (None if value is None else 0.0) for key, value in sample.cpu.items()}
-        return dataclasses.replace(sample, time=psutil.boot_time(), cpu=cpu, **zeroed)
+        return dataclasses.replace(sample, time=self.boot_time(), cpu=cpu, **zeroed)
 
 
 def compact(number, width):
@@ -936,8 +1059,8 @@ def print_stats(args, sampler):
     unit = UNITS[args.unit]
     cur = sampler.sample()
     vm = psutil.virtual_memory()
-    swap = psutil.swap_memory()
-    times = psutil.cpu_times()._asdict()
+    swap = sampler.swap_memory()
+    times = sampler.cpu_times()
 
     def memory(value, label):
         return (None if value is None else value // unit, f'{args.unit} {label}')
@@ -984,7 +1107,7 @@ def print_stats(args, sampler):
         (kib_to_pages(cur.swap_out), 'pages swapped out'),
         (cur.interrupts, 'interrupts'),
         (cur.ctx_switches, 'CPU context switches'),
-        (int(psutil.boot_time()), 'boot time'),
+        (int(sampler.boot_time()), 'boot time'),
         (cur.forks, 'forks'),
         (kib_to_pages(cur.compressions), 'pages compressed'),
         (kib_to_pages(cur.decompressions), 'pages decompressed'),
