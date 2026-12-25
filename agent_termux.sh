@@ -826,7 +826,7 @@ provision)
     fi
     info "provisioning the base (installs node and pi; log $LOG_DIR/$BASE_NAME.log)"
     launch_proot "$BASE_NAME" -c '
-        pkg install -y git openssh fd ripgrep uv python python-psutil \
+        printf "N\\n" | pkg install -y git openssh fd ripgrep uv python python-psutil \
             bash-completion bc file gdb hyperfine parallel strace sqlite \
             tree vim xxd zip zstd &&
         git config --global user.name "Container" &&

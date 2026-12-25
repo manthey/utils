@@ -221,6 +221,21 @@ class StreamingBuffer:
         self.buffer = self.buffer[n:]
         return result
 
+    def discard(self, n: int) -> None:
+        """Consume and drop n bytes without keeping them in memory."""
+        if n <= 0:
+            return
+        if n <= len(self.buffer):
+            self.buffer = self.buffer[n:]
+            return
+        n -= len(self.buffer)
+        self.buffer = bytearray()
+        while n > 0:
+            chunk = self.response.read(min(65536, n))
+            if not chunk:
+                break
+            n -= len(chunk)
+
 
 def parse_gguf_metadata(stream: 'StreamingBuffer') -> dict:  # noqa
     GGUF_MAGIC = 0x46554747
@@ -255,6 +270,22 @@ def parse_gguf_metadata(stream: 'StreamingBuffer') -> dict:  # noqa
             raise BufferError
         return read_fmt(fmt)
 
+    def skip_value(value_type):
+        # Consume bytes without materialising them. Used to skip the huge
+        # tokenizer vocab arrays (tokens/scores/merges) which are discarded
+        # below anyway and would otherwise be built as giant Python lists.
+        if value_type == 8:
+            stream.discard(read_fmt('<Q'))
+        elif value_type == 9:
+            elem_type = read_fmt('<I')
+            for _ in range(read_fmt('<Q')):
+                skip_value(elem_type)
+        else:
+            fmt = GGUF_VALUE_FORMATS.get(value_type)
+            if fmt is None:
+                raise BufferError
+            stream.discard(struct.calcsize(fmt))
+
     try:
         if read_fmt('<I') != GGUF_MAGIC:
             return {}
@@ -268,9 +299,12 @@ def parse_gguf_metadata(stream: 'StreamingBuffer') -> dict:  # noqa
         try:
             key = read_string()
             value_type = read_fmt('<I')
-            value = read_value(value_type)
-            if not key.startswith('tokenizer.ggml.'):
-                metadata[key] = value
+            if key.startswith('tokenizer.ggml.'):
+                # Vocab/merges arrays are enormous and never used downstream;
+                # skip their bytes instead of parsing them into lists.
+                skip_value(value_type)
+                continue
+            metadata[key] = read_value(value_type)
         except (BufferError, ValueError):
             break
     return metadata
@@ -455,11 +489,18 @@ def estimate_ollama_memory_gb(
 
 
 @cache.memoize(expire=86400 * 10)
-def fetch_gguf_file_sizes(api: huggingface_hub.HfApi, repo_id: str) -> list[tuple[str, int, bool]]:
+def fetch_gguf_tree_info(
+    api: huggingface_hub.HfApi, repo_id: str,
+) -> tuple[list[tuple[str, int, bool]], int]:
+    """Return ([(filename, size_bytes, is_chunked)], largest_projector_bytes).
+
+    Single tree listing per repo instead of one for file sizes and another
+    for the projector size.
+    """
     try:
         files = rate_limited_call(lambda: list(api.list_repo_tree(repo_id, recursive=False)))
     except Exception:
-        return []
+        return [], 0
     single_files = []
     chunked_groups = {}
     for f in files:
@@ -477,49 +518,41 @@ def fetch_gguf_file_sizes(api: huggingface_hub.HfApi, repo_id: str) -> list[tupl
             single_files.append((filename, size, False))
     for base, total_size in chunked_groups.items():
         single_files.append((f'{base}.gguf', total_size, True))
-    return single_files
-
-
-@cache.memoize(expire=86400 * 10)
-def fetch_gguf_auxiliary_size_bytes(api: huggingface_hub.HfApi, repo_id: str) -> int:
-    try:
-        files = rate_limited_call(lambda: list(api.list_repo_tree(repo_id, recursive=False)))
-    except Exception:
-        return 0
-    sizes = []
+    auxiliary_size = 0
     for f in files:
         filename = getattr(f, 'path', '') or ''
         if filename.endswith('.gguf') and re.search(
                 r'(^|[-_.])(mmproj|projector)([-_.]|$)', filename.lower()):
-            sizes.append(getattr(f, 'size', 0) or 0)
-    return max(sizes, default=0)
+            auxiliary_size = max(auxiliary_size, getattr(f, 'size', 0) or 0)
+    return single_files, auxiliary_size
 
 
 def select_best_quantization(
-    candidates: list[ModelInfo], gpu_memory_gb: float,
+    candidates: list[tuple[str, str, float, float | None]], gpu_memory_gb: float,
     min_memory: float | None, context_limit_gb: float | None = None,
     preferred_quants: list[str] | None = None,
-) -> ModelInfo | None:
+) -> tuple[str, str, float, float | None] | None:
+    """Pick the best (quantization, filename, size_gb, memory_burden_gb) tuple."""
     fitting = [
-        m for m in candidates if QUANT_PRIORITY_BITS.get(m.quantization, (None, 0))[0] is not None]
+        c for c in candidates if QUANT_PRIORITY_BITS.get(c[0], (None, 0))[0] is not None]
     if context_limit_gb is not None:
         fitting = [
-            m for m in fitting if m.memory_burden_gb is not None and
-            (min_memory or 0) <= m.memory_burden_gb <= context_limit_gb]
+            c for c in fitting if c[3] is not None and
+            (min_memory or 0) <= c[3] <= context_limit_gb]
     else:
-        fitting = [m for m in fitting if (min_memory or 0) <= m.size_gb <= gpu_memory_gb]
+        fitting = [c for c in fitting if (min_memory or 0) <= c[2] <= gpu_memory_gb]
     if not fitting:
         return None
     for quant in preferred_quants or []:
-        for m in fitting:
-            if m.quantization == quant:
-                return m
-    fitting.sort(key=lambda m: QUANT_PRIORITY_BITS.get(m.quantization, (99, 0))[0])
+        for c in fitting:
+            if c[0] == quant:
+                return c
+    fitting.sort(key=lambda c: QUANT_PRIORITY_BITS.get(c[0], (99, 0))[0])
     return fitting[0]
 
 
 @cache.memoize(expire=86400)
-def fetch_models_for_tag(tag, limit: int) -> list:
+def fetch_models_for_tag(tag, limit: int, downloads: int = 0) -> list:
     def fetch(t=tag):
         kwargs = {}
         expsib = ['siblings']
@@ -535,10 +568,26 @@ def fetch_models_for_tag(tag, limit: int) -> list:
             limit=limit if limit else None,
             **kwargs,
         ):
-            models.append(argparse.Namespace(**{k: getattr(m, k) for k in {
-                'author', 'card_data', 'config', 'created_at', 'downloads',
-                'gated', 'gguf', 'id', 'last_modified', 'siblings', 'tags',
-            } if hasattr(m, k)}))
+            model_downloads = getattr(m, 'downloads', 0) or 0
+            # Results are sorted by downloads (descending), so stop at the
+            # first model below the threshold instead of materialising the
+            # rest of the listing.
+            if downloads and model_downloads < downloads:
+                break
+            has_gguf = True
+            if expsib:
+                has_gguf = has_gguf_files(getattr(m, 'siblings', None))
+            # Keep only the fields used downstream: this list is memoized to
+            # disk, so slim rows mean a much smaller cache and heap footprint
+            # than keeping full ModelInfo objects with their sibling lists.
+            models.append(argparse.Namespace(
+                id=m.id,
+                downloads=model_downloads,
+                created_at=getattr(m, 'created_at', None),
+                last_modified=getattr(m, 'last_modified', None),
+                gguf=getattr(m, 'gguf', None),
+                has_gguf=has_gguf,
+            ))
         return models
 
     print(f"  Fetching models with tag '{tag}'")
@@ -548,11 +597,11 @@ def fetch_models_for_tag(tag, limit: int) -> list:
 def fetch_models_for_tags(tags: set[str], limit: int, downloads: int) -> list:
     all_models = []
     for tag in tags:
-        all_models.extend(fetch_models_for_tag(tag, limit))
+        all_models.extend(fetch_models_for_tag(tag, limit, downloads))
     seen = set()
     unique = []
     for m in all_models:
-        if m.id not in seen and m.downloads >= downloads:
+        if m.id not in seen:
             seen.add(m.id)
             unique.append(m)
     return unique
@@ -564,6 +613,8 @@ def discover_models(  # noqa
     min_memory: float | None = None, context_memory: int = 32768,
     context_limit_gb: float | None = None,
     preferred_quants: list[str] | None = None,
+    before: datetime.datetime | None = None,
+    after: datetime.datetime | None = None, use_modified: bool = False,
 ) -> list[ModelInfo]:
     print(f'Fetching {model_filter} models from HuggingFace')
     tags = set()
@@ -576,29 +627,41 @@ def discover_models(  # noqa
     with_gguf = [
         m for m in found_models
         if (not name_filter or re.search(name_filter, m.id, re.IGNORECASE)) and
-        (all_gguf or has_gguf_files(getattr(m, 'siblings', None)))
+        (all_gguf or m.has_gguf)
     ]
     discovered = {}
     skipped_no_fit = 0
     skipped_fetch_failed = 0
+    skipped_date = 0
     tw, _ = shutil.get_terminal_size()
     if model_filter != 'all':
         with_gguf = [m for m in with_gguf if matches_type(m.id, model_filter)]
-    for model in tqdm.tqdm(with_gguf, ncols=tw):
+    # Apply date filters before the expensive per-model network fetches.
+    to_process = []
+    for model in with_gguf:
+        mdate = (model.last_modified if use_modified else model.created_at) or model.created_at
+        if mdate is not None:
+            if before is not None and mdate > before:
+                skipped_date += 1
+                continue
+            if after is not None and mdate < after:
+                skipped_date += 1
+                continue
+        to_process.append(model)
+
+    def process(model) -> tuple[ModelInfo | None, str]:
         model_type = model_filter if model_filter != 'all' else (
             'code' if matches_type(model.id, 'code') else
             'vision' if matches_type(model.id, 'vision') else None
         )
-        gguf_files = fetch_gguf_file_sizes(api, model.id)
+        gguf_files, auxiliary_bytes = fetch_gguf_tree_info(api, model.id)
         if not gguf_files:
-            skipped_fetch_failed += 1
-            continue
-        if context_limit_gb is not None and gguf_files:
+            return None, 'fetch_failed'
+        if context_limit_gb is not None:
             gguf_files = [f for f in gguf_files if f[1] / 1024**3 <= context_limit_gb]
             if not gguf_files:
-                skipped_no_fit += 1
-                continue
-        auxiliary_size_gb = fetch_gguf_auxiliary_size_bytes(api, model.id) / (1024 ** 3)
+                return None, 'no_fit'
+        auxiliary_size_gb = auxiliary_bytes / (1024 ** 3)
         gguf_meta = getattr(model, 'gguf', {}) or {}
         gguf_candidate = next((f for f, _, chunked in gguf_files if not chunked), None)
         gguf_meta_parsed = fetch_gguf_metadata_from_repo(
@@ -622,7 +685,6 @@ def discover_models(  # noqa
                 embedding_length=arch.embedding_length,
             )
         if arch.num_layers is None or arch.num_kv_heads is None or arch.head_dim is None:
-            gguf_candidate = next((f for f, _, chunked in gguf_files if not chunked), None)
             if gguf_candidate:
                 gguf_meta_parsed = fetch_gguf_metadata_from_repo(model.id, gguf_candidate)
                 if gguf_meta_parsed:
@@ -635,8 +697,7 @@ def discover_models(  # noqa
                         context_length=arch.context_length or gguf_arch.context_length,
                         embedding_length=arch.embedding_length or gguf_arch.embedding_length,
                     )
-        candidates = []
-        quants = {}
+        quants: dict[str, tuple[str, float]] = {}
         for filename, size_bytes, is_chunked in gguf_files:
             if is_chunked:
                 continue
@@ -644,39 +705,53 @@ def discover_models(  # noqa
             if quant == 'UNKNOWN':
                 continue
             mem_gb = size_bytes / (1024 ** 3)
-            if quant not in quants or mem_gb > quants[quant]['size']:
-                quants[quant] = {'file': filename, 'size': mem_gb}
-        for quant, info in quants.items():
-            candidates.append(ModelInfo(
-                source='huggingface',
-                repo_id=model.id,
-                repo_name=model.id,
-                filename=info['file'],
-                size_gb=info['size'] + auxiliary_size_gb,
-                quantization=quant,
-                model_type=model_type,
-                is_chunked=False,
-                downloads=getattr(model, 'downloads', 0) or 0,
-                created=getattr(model, 'created_at', None),
-                modified=getattr(model, 'last_modified', None),
-                context_size=arch.context_length,
-                arch_params=arch,
-                memory_burden_gb=compute_memory_burden_gb(
-                    arch, quant, context_memory, info['size'] + auxiliary_size_gb),
-                has_tools=caps['has_tools'],
-                has_reasoning=caps['has_reasoning'],
-                has_vision=caps['has_vision'],
-                has_embedding=caps['has_embedding'],
-                has_decision=caps['has_decision'],
-            ))
+            if quant not in quants or mem_gb > quants[quant][1]:
+                quants[quant] = (filename, mem_gb)
+        # Only build the ModelInfo for the selected quantization instead of
+        # one per candidate quant.
+        candidates = [
+            (quant, filename, mem_gb + auxiliary_size_gb,
+             compute_memory_burden_gb(
+                 arch, quant, context_memory, mem_gb + auxiliary_size_gb))
+            for quant, (filename, mem_gb) in quants.items()]
         best = select_best_quantization(
             candidates, gpu_memory_gb, min_memory, context_limit_gb,
             preferred_quants=preferred_quants)
-        if best:
-            discovered[model.id] = best
+        if best is None:
+            return None, 'no_fit'
+        quant, filename, size_gb, memory_burden_gb = best
+        return ModelInfo(
+            source='huggingface',
+            repo_id=model.id,
+            repo_name=model.id,
+            filename=filename,
+            size_gb=size_gb,
+            quantization=quant,
+            model_type=model_type,
+            is_chunked=False,
+            downloads=getattr(model, 'downloads', 0) or 0,
+            created=getattr(model, 'created_at', None),
+            modified=getattr(model, 'last_modified', None),
+            context_size=arch.context_length,
+            arch_params=arch,
+            memory_burden_gb=memory_burden_gb,
+            has_tools=caps['has_tools'],
+            has_reasoning=caps['has_reasoning'],
+            has_vision=caps['has_vision'],
+            has_embedding=caps['has_embedding'],
+            has_decision=caps['has_decision'],
+        ), 'ok'
+
+    for model in tqdm.tqdm(to_process, ncols=tw):
+        best, status = process(model)
+        if status == 'ok':
+            discovered[best.repo_id] = best
+        elif status == 'fetch_failed':
+            skipped_fetch_failed += 1
         else:
             skipped_no_fit += 1
     print(f'Found {len(discovered)} matching models')
+    print(f'  Skipped (date range): {skipped_date}')
     print(f'  Skipped (fetch failed): {skipped_fetch_failed}')
     print(f'  Skipped (all too large): {skipped_no_fit}')
     return list(discovered.values())
@@ -823,33 +898,6 @@ OLLAMA_PLAIN_HEADERS = {
 }
 
 
-def extract_pull_number(text: str) -> int | None:
-    """Extract a numeric pull count from raw span text like '15.8M', '2', etc.
-
-    Returns None when the text does not look like a valid pull count (e.g. model param
-    sizes such as '4b', bare integers less than 1.0, or non-numeric strings).
-    """
-    t = text.strip()
-    if not t:
-        return None
-    # Strip trailing commas and whitespace
-    t = t.rstrip(',')
-    multipliers: dict[str, int] = {'K': 1_000, 'M': 1_000_000, 'B': 1_000_000_000}
-    for suffix, mult in multipliers.items():
-        if t.upper().endswith(suffix):
-            num_part = t[:-1].strip()
-            try:
-                n = float(num_part.replace(',', ''))
-                return int(n * mult)
-            except ValueError:
-                continue  # e.g. 'e2b' — strip 'b' leaves just 'e', not a valid float
-    try:
-        n = int(t)
-        return n if n > 0 else None
-    except ValueError:
-        return None
-
-
 def score_model(m: ModelInfo, gpu_memory: float | None,
                 context_limit: float | None) -> float:
     """Score a model for selection. Higher = better.
@@ -939,7 +987,22 @@ def fetch_ollama_tags_page(model_path: str) -> str:
         return resp.read().decode('utf-8', errors='replace')
 
 
-def scrape_ollama_search_models(query: str, limit: int, downloads_min: int) -> list[dict]:  # noqa
+def scrape_ollama_search_models(query: str, limit: int, downloads_min: int) -> list[dict]:
+    """Scrape model cards from ollama.com search result pages.
+
+    Each result is an ``<li>`` wrapping one anchor:
+
+        <li ...><a href="/library/name" class="group grid ...">
+          <h2 title="name"><span>name</span></h2>
+          <span title="Updated December 19, 2026">5d</span>
+          ... rounded-md badge spans: capabilities (tools, thinking, ...)
+              and parameter sizes (30b, 270m, ...) ...
+          <span title="120,977 downloads"><span>121K</span></span>
+        </a></li>
+
+    The owner namespace only appears in the href: '/library/name' is the
+    official library, anything else is '/Owner/model'.
+    """
     models: list[dict] = []
     seen: set[str] = set()
     page = 1
@@ -949,122 +1012,50 @@ def scrape_ollama_search_models(query: str, limit: int, downloads_min: int) -> l
         except (urllib.error.URLError, OSError) as e:
             print(f'  Failed to fetch page {page}: {e}')
             break
-        model_blocks = re.findall(
-            r'<li[^>]*class="[^"]*items-baseline[^"]*"[^>]*>(.*?)</a>\s*</li>',
+        blocks = re.findall(
+            r'<a href="(/[^":]+)" class="group grid[^>]*>(.*?)</a>',
             html, re.DOTALL)
-        if not model_blocks:
+        if not blocks:
             break
-        for block in model_blocks:
-            # Extract href (e.g. "/user/ModelName-Q5_K_M")
-            href_match = re.search(r'href="(/[^"]*?/[^"]+)"', block)
-            if not href_match:
-                continue
-            link_path = href_match.group(1).rstrip('"')
-            # Extract all title attributes early — we need them for datae
-            # parsing and as a fallback for display names when span isn't
-            # available.
-            all_titles: list[str] = re.findall(r'title="([^"]*)"', block)
-            # Prefer <h2><span>user/name</span> over title="" because the
-            # span includes the full user/repo name which is essential for
-            # anchored regex patterns (e.g. "^qwen3.5" must not match
-            # "user/qwen3.5...").
-            displayed: str | None = None
-            span_match = re.search(
-                r'<h2[^>]*>\s*<span[^>]*>([^<]+)</span>', block, re.DOTALL)
-            if span_match:
-                span_name = span_match.group(1).strip()
-                if span_name and span_name not in seen:
-                    displayed = span_name
-            if not displayed:
-                for t in all_titles:
-                    if 'AM' in t or 'PM' in t or re.search(
-                            r'\d{1,2}:\d{2}\s*(AM|PM)', t, re.IGNORECASE):
-                        continue
-                    stripped_t = t.strip()
-                    if stripped_t and stripped_t not in seen:
-                        displayed = stripped_t
-                        break
-            if not displayed:
+        for link_path, block in blocks:
+            # Namespace comes from the URL: '/library/name' -> 'name',
+            # '/Owner/model' -> 'Owner/model' (the h2 title lacks the owner).
+            displayed = link_path.lstrip('/')
+            displayed = displayed.removeprefix('library/')
+            if not displayed or displayed in seen:
                 continue
             seen.add(displayed)
-            # Extract pull count: look for the <span> before "Pulls" label
-            # Handle suffixed values like "15.8M" and raw integers.
-            pull_num: str = '0'
-            all_pull_spans = list(re.finditer(r'<span[^>]*>([^<]*)</span>', block))
-            for pm in all_pull_spans:
-                if pm.group(1).strip().lower() == 'pulls':
-                    # Look backward ~200 chars for a <span> number
-                    idx = pm.start()
-                    prior = block[max(0, idx - 200):idx]
-                    num_match = re.search(r'<span[^>]*>([^<]*)</span>', prior)
-                    if num_match:
-                        nval = extract_pull_number(num_match.group(1))
-                        if nval:
-                            pull_num = str(nval)
-                            break
-            # Fallback: look forward from the label span
-            if pull_num == '0':
-                for pm in all_pull_spans:
-                    if pm.group(1).strip().lower() == 'pulls':
-                        fwd = block[pm.end():]
-                        fs = re.search(r'<span[^>]*>([^<]*)</span>', fwd)
-                        if fs:
-                            nval = extract_pull_number(fs.group(1))
-                            if nval:
-                                pull_num = str(nval)
-                                break
-                        break
-            # Fallback: pick the largest span value that looks like a
-            # suffixed count
-            if pull_num == '0':
-                large = 0
-                for m in all_pull_spans:
-                    s = m.group(1).strip()
-                    nval = extract_pull_number(s)
-                    if nval and nval > large:
-                        large = nval
-            if pull_num != '0' and parse_pull_count(pull_num) < 100:
-                has_m_suffix = any(
-                    m.group(1).strip().upper().endswith(('M', 'K')) for m in all_pull_spans)
-                tags_spans = [sp.group(1).strip() for sp in all_pull_spans]
-                if not has_m_suffix and any('tags' in t.lower() for t in tags_spans):
-                    pull_num = '0'  # Discard — likely a tag count, not pulls
-            pull_count = parse_pull_count(pull_num)
-            # Extract capabilities from colored badge spans (rounded-md class)
-            capabilities: list[str] = re.findall(
-                r'class="[^"]*rounded-md[^"]*"[^>]*>([^<]+)', block)
-            capabilities = [c.strip().lower() for c in capabilities]
-            all_badges: list[str] = re.findall(
-                r'class="[^"]*rounded-md[^"]*"[^>]*>([^<]+)', block)
-            badges_set = {b.strip().lower() for b in all_badges}
-            is_cloud: bool = 'cloud' in badges_set
-            sizes: list[str] = []
-            # Extract last-modified date from title attributes with UTC/AM/PM
-            updated_title: str = ''
-            for dt in all_titles:
-                try:
-                    import dateutil.parser as _parser_dt
-                    parsed_dt = _parser_dt.parse(dt)
-                    if parsed_dt.tzinfo is None:
-                        continue
-                    updated_title = dt
-                    break
-                except (ValueError, OverflowError):
-                    continue
+            # Exact pull count from the title attribute, e.g.
+            # title="120,977 downloads".
+            pull_count = 0
+            pull_match = re.search(r'title="([\d,]+) downloads"', block)
+            if pull_match:
+                pull_count = parse_pull_count(pull_match.group(1))
+            # Badge spans carry both capabilities (tools, thinking, vision,
+            # cloud, ...) and parameter sizes (30b, 270m, ...).
+            badges = [
+                b.strip().lower()
+                for b in re.findall(r'class="[^"]*rounded-md[^"]*"[^>]*>([^<]+)', block)]
+            capabilities = [b for b in badges if not re.fullmatch(r'[\d.]+[bmk]', b)]
+            param_sizes = [b for b in badges if re.fullmatch(r'[\d.]+[bmk]', b)]
+            # Last-modified date, e.g. title="Updated December 19, 2026".
+            updated_match = re.search(r'title="Updated ([^"]+)"', block)
+            updated_title: str = updated_match.group(1) if updated_match else ''
             models.append({
                 'name': displayed,
                 'href': link_path,
                 'pulls': pull_count,
                 'capabilities': capabilities,
-                'is_cloud': is_cloud,
-                'param_sizes': sizes,
+                'is_cloud': 'cloud' in badges,
+                'param_sizes': param_sizes,
                 'updated_title': updated_title,
             })
             if limit and len(models) >= limit:
                 break
         if limit and len(models) >= limit:
             break
-        # Check for next page via hx-get="...page=N" pattern
+        # Infinite-scroll sentinel loads the next page via
+        # <li hx-get="/search?page=N+1&q=..." hx-trigger="revealed" ...>
         all_hx_get = re.findall(r'hx-get="([^"]*)"', html)
         if not any(f'page={page + 1}' in h for h in all_hx_get):
             break
@@ -1201,8 +1192,11 @@ def discover_ollama_registry_models(  # noqa
         modified = None
         if search_model['updated_title']:
             try:
-                modified = dateutil.parser.parse(
-                    search_model['updated_title']).astimezone(datetime.timezone.utc)
+                modified = dateutil.parser.parse(search_model['updated_title'])
+                if modified.tzinfo is None:
+                    modified = modified.replace(tzinfo=datetime.timezone.utc)
+                else:
+                    modified = modified.astimezone(datetime.timezone.utc)
             except (ValueError, OverflowError):
                 pass
         candidates = []
@@ -1366,6 +1360,10 @@ def main():  # noqa
         if unknown:
             print(f'Warning: unknown quantization(s) ignored: {", ".join(unknown)}')
         preferred_quants = [q for q in preferred_quants if q in QUANT_PRIORITY_BITS] or None
+    before = dateutil.parser.parse(args.before).astimezone(
+        datetime.timezone.utc) if args.before else None
+    after = dateutil.parser.parse(args.after).astimezone(
+        datetime.timezone.utc) if args.after else None
     if args.local:
         args.source = 'local'
     source = set(args.source.split(','))
@@ -1447,12 +1445,9 @@ def main():  # noqa
             min_memory=args.min, context_memory=args.context_memory,
             context_limit_gb=args.context_limit,
             preferred_quants=preferred_quants,
+            before=before, after=after, use_modified=args.modified,
         ))
-    if args.before or args.after:
-        before = dateutil.parser.parse(args.before).astimezone(
-            datetime.timezone.utc) if args.before else None
-        after = dateutil.parser.parse(args.after).astimezone(
-            datetime.timezone.utc) if args.after else None
+    if before is not None or after is not None:
         filtered = []
         for m in models:
             mdate = (m.modified if args.modified else m.created) or m.created
