@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = '>=3.11'
+# dependencies = [
+#   "psutil>=5.9; sys_platform == 'linux'",
+#   "psutil>=5.9; sys_platform == 'darwin'",
+#   "psutil>=5.9; sys_platform == 'win32'",
+# ]
+# ///
 """Cross-platform vmstat work-alike for Linux, macOS and Windows.
 
 The columns mirror procps vmstat. Where a platform has no exact equivalent,
@@ -450,7 +458,8 @@ class Sysinfo:
     def read(self):
         """(1-minute load average, uptime in seconds, used swap in bytes)."""
         if self.syscall(self.ctypes.byref(self.info)):
-            raise OSError('sysinfo failed')
+            msg = 'sysinfo failed'
+            raise OSError(msg)
         unit = self.info.mem_unit or 1
         return (
             self.info.loads[0] / 65536,
@@ -754,11 +763,21 @@ def layout(columns, rows, available):
     natural_widths = list(widths)
     budget = available - (len(columns) - 1)
 
+    def renderable(index):
+        """Narrowest width at which every value still fits, abbreviated if need be."""
+        column = columns[index]
+        width = column.minimum
+        while width < natural_widths[index] and any(
+            len(format_cell(row[index], width, column, True)) > width for row in rows
+        ):
+            width += 1
+        return width
+
     def floor(index, use_preferred):
         column = columns[index]
         if not column.scalable:
             return natural_widths[index]
-        lowest = column.minimum
+        lowest = renderable(index)
         return max(lowest, column.preferred) if use_preferred else lowest
 
     for use_preferred in (True, False):
@@ -821,8 +840,8 @@ def vm_columns(wide, active, timestamp, extended):
     procs = 4 if wide else 2
     cpu = 3 if wide else 2
     columns = [
-        Column('procs', 'r', procs, 2),
-        Column('procs', 'b', procs, 2),
+        Column('procs', 'r', procs, 1),
+        Column('procs', 'b', procs, 1),
         Column('memory', 'swpd', memory, 4),
         Column('memory', 'free', memory, 4),
         Column('memory', 'inact' if active else 'buff', memory, 4),
@@ -971,6 +990,13 @@ def run_vm(args, sampler):  # noqa
                 candidate = natural_widths
             else:
                 candidate = layout(columns, [values], available)
+        elif available is not None and any(
+            len(format_cell(value, width, column, True)) > width
+            for column, width, value in zip(columns, widths, values, strict=True)
+        ):
+            # A value no longer fits even abbreviated (e.g. procs grew);
+            # re-layout so its column gets more room.
+            candidate = layout(columns, [values], available)
         else:
             # No resize. Don't re-layout on every data change
             candidate = list(widths)
