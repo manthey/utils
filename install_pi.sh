@@ -370,7 +370,9 @@ EOF
 LOOPPOLICE_CFG="$HOME/.pi/agent/npm/node_modules/pi-loop-police/extensions/loop-police.json"
 cat > "$LOOPPOLICE_CFG" <<'EOF'
 {
-  "REREAD_WINDOW": 0
+  "REREAD_WINDOW": 0,
+  "FINGERPRINT_LEN": 300,
+  "SEMANTIC_THRESHOLD": 10
 }
 EOF
 chmod +x "$BINDIR/pidev.sh"
