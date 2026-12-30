@@ -407,7 +407,7 @@ def main():
         '--api-key', default=os.environ.get('OPENAI_API_KEY', 'ollama'),
         help='API key sent to the endpoint.  Default %(default)s.')
     parser.add_argument(
-        '--model', '-m', default='qwen3.6:35b',
+        '--model', '-m', default='qwen4:35b-a3b',
         help='Vision model identifier. Default %(default)s.')
     parser.add_argument(
         '--whisper-model', default='small',

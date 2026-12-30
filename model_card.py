@@ -345,7 +345,7 @@ def split_hf_model(model_name: str, base_url: str = '') -> tuple[str, str | None
     name (for example ':groq' or ':novita') to control provider selection.
     The base model id (the part before the colon) is what the Hugging Face hub
     API expects.  Other OpenAI-compatible servers use colons in model tags
-    (for example 'qwen3.6:35b'), so the suffix is only treated as a selection
+    (for example 'qwen4:35b-a3b'), so the suffix is only treated as a selection
     hint for Hugging Face hosts.
     """
     if 'huggingface' not in base_url:

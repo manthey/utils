@@ -274,7 +274,7 @@ EOF
 
 cat > "$HOME/.pi/agent/settings.json" <<'EOF'
 {
-  "defaultModel": "qwen3.6:35b",
+  "defaultModel": "qwen4:35b-a3b",
   "defaultProjectTrust": "always",
   "defaultProvider": "ollama",
   "defaultThinkingLevel": "minimal",
@@ -317,7 +317,7 @@ cat > "$HOME/.pi/agent/models.json" <<'EOF'
         "supportsDeveloperRole": false
       },
       "models": [
-        { "id": "qwen3.6:35b" }
+        { "id": "qwen4:35b-a3b" }
       ]
     },
     "local-llm": {
