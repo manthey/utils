@@ -6,6 +6,11 @@
 #     "tqdm",
 # ]
 # ///
+#
+# apt-get update && apt-get install curl git cmake -y
+# curl -LsSf https://astral.sh/uv/install.sh | sh
+# source $HOME/.local/bin/env
+# uv run /tmp/hf_to_ollama.py --work-dir /tmp/work https://hf.co/...
 """Import a Hugging Face model into Ollama.
 
 Given a Hugging Face model (URL or ``owner/name``), download what is needed,
@@ -26,12 +31,6 @@ llama.cpp is cloned and built (CPU only; nothing here needs a GPU) into a cache
 directory the first time it is needed.  The build is pinned to the llama.cpp
 release the installed Ollama bundles, so the produced GGUF never uses anything
 newer than Ollama's runner understands.  No importance matrix is used.
-
-Examples::
-
-    hf_to_ollama.py https://huggingface.co/thomsonreuters/Thomson-1.1-Small
-    hf_to_ollama.py bartowski/some_model-GGUF --quant Q5_K_M
-    hf_to_ollama.py hf.co/owner/model:Q4_K_M --parameter num_ctx 32768
 """
 
 import argparse
@@ -52,6 +51,11 @@ import urllib.request
 from tqdm import tqdm
 
 LLAMA_CPP_REPO = 'https://github.com/ggml-org/llama.cpp'
+TORCH_CPU_INDEX = 'https://download.pytorch.org/whl/cpu'
+# quantization_config.quant_method values convert_hf_to_gguf.py can dequantize
+# (its dequant_model); bitsandbytes, for instance, is not among them.
+DEQUANT_METHODS = {'bitnet', 'fp8', 'mxfp8', 'bsgemm-moe', 'gptq', 'compressed-tensors',
+                   'modelopt', 'modelopt_mixed'}
 OLLAMA_SPLIT_GGUF_MIN_VERSION = (0, 35, 0)
 # Quant types bartowski publishes as "<base>_L": the base type with the
 # embedding and output tensors kept at Q8_0.
@@ -304,22 +308,49 @@ class LlamaCpp:
         if not self.args.build and not self.args.llama_cpp:
             self.fetch_prebuilt()
             found = self.find_binary(name)
-            if found and self.tool_works(found):
-                return found
             if found:
-                log(f'Prebuilt {name} does not run on this system; building from source')
+                error = self.tool_error(found)
+                if error is None:
+                    return found
+                fail(f'the prebuilt {name} does not run on this system:\n{error}\n'
+                     'Install the missing shared library (on Debian/Ubuntu the usual ones '
+                     'are libgomp1, libstdc++6, libssl3, zlib1g and libzstd1), or pass '
+                     '--build to compile llama.cpp from source, which needs cmake and a '
+                     'C++ compiler')
         self.build()
         found = self.find_binary(name)
         if found:
             return found
         fail(f'{name} was not produced by the llama.cpp build in {self.dir()}')
 
-    def tool_works(self, path):
+    def tool_error(self, path):
+        """None when the tool runs, else the loader or program error text."""
         try:
             res = subprocess.run([path, '--help'], capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return 'usage' in (res.stdout + res.stderr).lower()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return str(exc)
+        out = res.stdout + res.stderr
+        return None if 'usage' in out.lower() else out.strip()[-500:]
+
+    def supported_architectures(self):
+        """Sets of Hugging Face architecture names the converter can handle,
+        as (text, mmproj).  The converter's listing is cached per checkout.
+        """
+        cache = os.path.join(self.dir(), 'supported-models.txt')
+        if not os.path.exists(cache):
+            res = self.runner.capture(self.convert_cmd() + ['--print-supported-models'])
+            with open(cache, 'w', encoding='utf-8') as fptr:
+                fptr.write(res.stdout + res.stderr)
+        text, mmproj, current = set(), set(), None
+        with open(cache, encoding='utf-8') as fptr:
+            for line in fptr:
+                if line.startswith('TEXT models'):
+                    current = text
+                elif line.startswith('MMPROJ models'):
+                    current = mmproj
+                elif line.strip().startswith('- ') and current is not None:
+                    current.add(line.strip()[2:].strip())
+        return text, mmproj
 
     def fetch_prebuilt(self):
         """Download the CPU release archive for this platform into prebuilt/."""
@@ -374,9 +405,43 @@ class LlamaCpp:
         the converter's own pinned requirements (uv manages it).
         """
         path = self.dir()
-        reqs = os.path.join(path, 'requirements', 'requirements-convert_hf_to_gguf.txt')
+        # uv ignores the CPU torch index named inside the requirements file, so
+        # name it here; without it uv installs the multi-gigabyte CUDA torch.
         return ['uv', 'run', '--no-project', '--python', self.args.python,
-                '--with-requirements', reqs, os.path.join(path, 'convert_hf_to_gguf.py')]
+                '--index', TORCH_CPU_INDEX, '--with-requirements', self.requirements(),
+                os.path.join(path, 'convert_hf_to_gguf.py')]
+
+    def requirements(self):
+        """Path to a requirements file for the converter, generated from the
+        checkout's own files with their -r includes inlined and the protobuf
+        pin corrected: builds up to late 2026 cap protobuf below 5 while
+        accepting sentencepiece 0.2.1+, whose generated code needs protobuf
+        5.26 or later, and the old protobuf's C extension does not load on
+        Python 3.15 either.
+        """
+        reqdir = os.path.join(self.dir(), 'requirements')
+        out = os.path.join(reqdir, 'hf_to_ollama-convert.txt')
+        if os.path.exists(out):
+            return out
+        lines = []
+
+        def inline(name):
+            with open(os.path.join(reqdir, name), encoding='utf-8') as fptr:
+                for line in fptr:
+                    line = line.strip()
+                    if line.startswith('-r '):
+                        inline(os.path.basename(line[3:].strip()))
+                    elif line.startswith('--'):
+                        continue
+                    elif re.match(r'protobuf\b', line):
+                        lines.append('protobuf>=5.26,<8.0.0')
+                    elif line and not line.startswith('#'):
+                        lines.append(line)
+
+        inline('requirements-convert_hf_to_gguf.txt')
+        with open(out, 'w', encoding='utf-8') as fptr:
+            fptr.write('\n'.join(lines) + '\n')
+        return out
 
 
 def count_safetensors_tensors(model_dir):
@@ -419,17 +484,51 @@ def quantize_progress(desc):
     return progress
 
 
-def model_has_vision(model_dir):
-    """Guess from config.json whether the model has a vision encoder."""
-    try:
-        with open(os.path.join(model_dir, 'config.json'), encoding='utf-8') as fptr:
-            config = json.load(fptr)
-    except (OSError, ValueError):
-        return False
+def model_has_vision(config):
+    """Guess from the config.json contents whether the model has a vision
+    encoder.
+    """
     if any(key in config for key in VISION_CONFIG_KEYS):
         return True
     archs = config.get('architectures') or []
     return any(VISION_ARCH_RE.search(arch) for arch in archs)
+
+
+def check_architecture(args, files, model_dir, llama):
+    """Fetch only config.json and make sure llama.cpp can convert this
+    architecture before anything large is downloaded.  Returns whether a
+    vision projector should be exported.
+    """
+    from huggingface_hub import hf_hub_download
+    names = [e.path for e in files]
+    if 'config.json' not in names:
+        fail(f'{args.repo_id} has no config.json, so it is not a transformers-format model '
+             'and llama.cpp cannot convert it')
+    hf_hub_download(args.repo_id, 'config.json', revision=args.revision, local_dir=model_dir)
+    with open(os.path.join(model_dir, 'config.json'), encoding='utf-8') as fptr:
+        config = json.load(fptr)
+    # The converter picks the text architecture from text_config and the
+    # projector architecture from vision_config when those exist, else from
+    # the top level; accept any of those names.
+    top = config.get('architectures') or [config.get('model_type') or 'unknown']
+    text_names = (config.get('text_config') or {}).get('architectures') or []
+    vision_names = (config.get('vision_config') or {}).get('architectures') or []
+    text_archs, mmproj_archs = llama.supported_architectures()
+    if not set(top + text_names) & text_archs:
+        fail(f'{args.repo_id} is a {top[0]} model, which this llama.cpp cannot convert '
+             '(see --print-supported-models in convert_hf_to_gguf.py for the list)')
+    method = (config.get('quantization_config') or {}).get('quant_method')
+    if method and method not in DEQUANT_METHODS and not args.force:
+        fail(f'{args.repo_id} is stored as {method} quantized weights, which the converter '
+             'cannot dequantize (it handles ' + ', '.join(sorted(DEQUANT_METHODS)) + '); '
+             'look for an unquantized or GGUF version of the model, or pass --force to try')
+    vision = args.vision or (not args.no_vision and model_has_vision(config))
+    if vision and not set(top + vision_names) & mmproj_archs:
+        fail(f'{args.repo_id} has a vision encoder but this llama.cpp cannot export a '
+             f'projector for {top[0]}; rerun with --no-vision to import the text model only')
+    log(f'Architecture {top[0]}: text conversion supported' +
+        (', vision projector supported' if vision else ''))
+    return vision
 
 
 def quant_args(quant):
@@ -588,6 +687,7 @@ def convert_repo(args, api, files, quant_override, work, runner, ollama, llama):
     # missing prerequisite fails early.
     quantize = llama.binary('llama-quantize')
     model_dir = os.path.join(work, 'source')
+    vision = check_architecture(args, files, model_dir, llama)
     base = args.repo_id.split('/', 1)[1]
     text_gguf = os.path.join(work, f'{base}-{args.outtype}.gguf')
     mmproj_path = os.path.join(work, f'mmproj-{base}-{args.mmproj_type}.gguf')
@@ -610,7 +710,8 @@ def convert_repo(args, api, files, quant_override, work, runner, ollama, llama):
                                             model_dir],
                          args.converter_arg or [], count_safetensors_tensors(model_dir))
             mark_done(text_gguf)
-    vision = convert_projector(args, runner, convert, model_dir, mmproj_path, no_vision_marker)
+    vision = convert_projector(args, runner, convert, model_dir, mmproj_path, no_vision_marker,
+                               vision)
     if is_done(quant_gguf):
         log(f'Reusing quantized {quant_gguf}')
     else:
@@ -623,19 +724,14 @@ def convert_repo(args, api, files, quant_override, work, runner, ollama, llama):
     return quant_gguf, mmproj_path if vision else None, quant
 
 
-def convert_projector(args, runner, convert, model_dir, mmproj_path, no_vision_marker):
-    """Export the vision projector when the model has one (or is forced with
-    --vision).  Returns whether a projector is available.
+def convert_projector(args, runner, convert, model_dir, mmproj_path, no_vision_marker, vision):
+    """Export the vision projector when check_architecture() decided the model
+    has one.  Returns whether a projector is available.
     """
     if is_done(mmproj_path):
         log(f'Reusing converted projector {mmproj_path}')
         return True
-    if os.path.exists(no_vision_marker) and not args.vision:
-        return False
-    vision = args.vision or (not args.no_vision and model_has_vision(model_dir))
     if not vision:
-        if not args.no_vision:
-            log('No vision encoder detected in config.json')
         with open(no_vision_marker, 'w', encoding='utf-8') as fptr:
             fptr.write('ok\n')
         return False
@@ -767,7 +863,8 @@ def main():
         os.environ.get('XDG_CACHE_HOME', os.path.expanduser('~/.cache')), 'hf_to_ollama'),
         help='Where llama.cpp checkouts are kept (default: %(default)s)')
     parser.add_argument('--python', default=f'{sys.version_info.major}.{sys.version_info.minor}',
-                        help='Python version uv uses for the converter (default: %(default)s)')
+                        help='Python version uv uses for the converter environment '
+                        '(default: the one running this script, %(default)s)')
     parser.add_argument('--jobs', '-j', type=int, default=os.cpu_count() or 4,
                         help='Threads for building and quantizing (default: %(default)s)')
     parser.add_argument('--force', action='store_true',
