@@ -1625,7 +1625,7 @@ def test_knowledge_recency_2(
     })
 
 
-@register_test('storytelling', 'Storytelling', skip=True, version=1)
+@register_test('storytelling', 'Storytelling', skip=True, version=1, category='storytelling')
 def test_storytelling(
     client: OpenAI, model_name: str, ollama_base_url: str, ollama_docker_url: str,
 ) -> TestResult:
