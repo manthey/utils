@@ -2156,6 +2156,14 @@ def order_tests(test_defs: list[TestDefinition]) -> list[TestDefinition]:
     return ordered
 
 
+def ordered_summary_tests(summary) -> list[str]:
+    """Summary tests in run order, then collected-only tests in seen order."""
+    seen = set(summary['tests'])
+    tests = [td.name for td in order_tests(TEST_REGISTRY) if td.name in seen]
+    tests += [t for t in summary['tests'] if t not in set(tests)]
+    return tests
+
+
 def requirement_met(
     test_def: TestDefinition,
     results: list[tuple[TestDefinition, TestResult]],
@@ -2463,16 +2471,17 @@ def rank_all_models(summary) -> list[str]:
 def summary_table(summary, models):
     models = set(models or [])
     known = {t.name: t.description for t in TEST_REGISTRY}
+    tests = ordered_summary_tests(summary)
     cols = list(summary['columns'])
     rows = []
-    for t in summary['tests']:
+    for t in tests:
         cols += [f'{known.get(t, t)}', 'Duration', 'Score', 'Tokens']
     cols += ['Covered', 'Present', 'Rank']
     sorted_models = rank_all_models(summary)
     for idx, mname in enumerate(sorted_models):
         model = summary['models'][mname]
         row = [model['metadata'].get(col, '') for col in summary['columns']]
-        for t in summary['tests']:
+        for t in tests:
             tval = model['tests'].get(t, {})
             score = tval.get('score')
             score_str = '' if score is None else f'{score:.5f}'.rstrip('0').rstrip('.')
@@ -2660,7 +2669,7 @@ def create_report(report_spec, output_dir, summary):
     report_path = report_spec.split(',', 1)[0]
     if ',' in report_spec:
         only = report_path.split(',')[1:]
-    for t in summary['tests']:
+    for t in ordered_summary_tests(summary):
         if only and t not in only:
             continue
         found = {}
