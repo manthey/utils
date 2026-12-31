@@ -14,9 +14,10 @@ the closest available measure is used, as noted below. Columns with nothing
 comparable on this OS (or for this user, e.g. cs on macOS without root) are
 omitted; a value that is missing only for one report is shown as "-".
 
-When stdout is a terminal, columns shrink to fit its width and values that no
-longer fit get a decimal suffix (75458 -> 75k). Piped output is never
-abbreviated unless COLUMNS is set.
+When stdout is a terminal, columns keep their widths -- preferred widths,
+wider under -w -- while every value still renders in them, and reflow from
+the left when one no longer does; oversized values get a decimal suffix
+(75458 -> 75k). Piped output is never abbreviated unless COLUMNS is set.
 
 FIELD DESCRIPTION FOR VM MODE
   Procs
@@ -151,6 +152,7 @@ class Column:
     minimum: int
     scalable: bool = True
     text: bool = False
+    wide: int | None = None
 
 
 @dataclasses.dataclass
@@ -752,6 +754,71 @@ def format_cell(value, width, column, abbreviate):
     return text.rjust(width)
 
 
+def floor_width(column, value):
+    """Narrowest width that shows value without overflow or precision loss."""
+    text = plain(value)
+    if column.text:
+        return column.minimum
+    if not column.scalable:
+        return max(column.minimum, len(text))
+    width = column.minimum
+    while (width < len(text) and len(format_cell(value, width, column, True)) > width):
+        width += 1
+    if width == column.minimum and column.minimum > 1:
+        cell = format_cell(value, width - 1, column, True)
+        if len(cell) == width - 1:
+            reference = format_cell(value, width, column, True).strip()
+            if cell.strip() == reference:
+                return width - 1
+    return width
+
+
+def column_widths(columns, values, available, wide):
+    """Pick column widths for one report.
+
+    Every column wants its preferred width -- the wide one under -w -- and
+    never less than the narrowest width that renders its value without
+    overflow or precision loss.  Values that would need more room than
+    that are shown with a decimal suffix instead, so ordinary value jitter
+    never reflows the layout.  When the total will not fit, columns give
+    up their preference one tier at a time, each tier taken from the left:
+    first the wide bonus, then the preferred padding down to every
+    column's minimum, and only once nothing sits above its minimum the
+    relaxation below minimum that identical rendering allows.  The tiers
+    below the wide bonus are exactly what a non-wide run computes, so wide
+    output can only ever be wider than plain output.  Piped output has no
+    width to fit and always shows full values.
+    """
+    floors = [floor_width(column, value)
+              for column, value in zip(columns, values, strict=True)]
+    rooms = []
+    for column, value in zip(columns, values, strict=True):
+        room = (column.wide if wide and column.wide is not None
+                else column.preferred)
+        if available is None:
+            room = max(room, len(plain(value)))
+        rooms.append(room)
+    widths = [max(floor, room)
+              for floor, room in zip(floors, rooms, strict=True)]
+    if available is None:
+        return widths
+    budget = available - len(columns) + 1
+    overage = sum(widths) - budget
+    for limits in ([max(floor, column.preferred)
+                    for column, floor in zip(columns, floors, strict=True)],
+                   [max(column.minimum, floor)
+                    for column, floor in zip(columns, floors, strict=True)],
+                   floors):
+        for index in range(len(columns)):
+            if overage <= 0:
+                return widths
+            drop = min(widths[index] - limits[index], overage)
+            if drop > 0:
+                widths[index] -= drop
+                overage -= drop
+    return widths
+
+
 def layout(columns, rows, available):
     """Pick column widths: natural size first, then shrink the widest to fit."""
     widths = []
@@ -834,37 +901,33 @@ def terminal_size():
 
 
 def vm_columns(wide, active, timestamp, extended):
-    memory = 12 if wide else 6
-    io = 6 if wide else 5
-    system = 6 if wide else 4
-    procs = 4 if wide else 2
-    cpu = 3 if wide else 2
     columns = [
-        Column('procs', 'r', procs, 1),
-        Column('procs', 'b', procs, 1),
-        Column('memory', 'swpd', memory, 4),
-        Column('memory', 'free', memory, 4),
-        Column('memory', 'inact' if active else 'buff', memory, 4),
-        Column('memory', 'active' if active else 'cache', memory, 4),
+        Column('procs', 'r', 2, 1, wide=4),
+        Column('procs', 'b', 2, 1, wide=4),
+        Column('memory', 'swpd', 6, 4, wide=8),
+        Column('memory', 'free', 6, 4, wide=8),
+        Column('memory', 'inact' if active else 'buff', 6, 4, wide=8),
+        Column('memory', 'active' if active else 'cache', 6, 4, wide=8),
         Column('swap', 'si', 4, 4),
         Column('swap', 'so', 4, 4),
-        Column('io', 'bi', io, 4),
-        Column('io', 'bo', io, 4),
-        Column('system', 'in', system, 4),
-        Column('system', 'cs', system, 4),
+        Column('io', 'bi', 5, 4, wide=6),
+        Column('io', 'bo', 5, 4, wide=6),
+        Column('system', 'in', 4, 4, wide=6),
+        Column('system', 'cs', 4, 4, wide=6),
     ]
-    columns += [Column('cpu', name, cpu, 2, scalable=False)
+    columns += [Column('cpu', name, 2, 2, scalable=False, wide=3)
                 for name in ('us', 'sy', 'id', 'wa', 'st')]
     if extended:
         columns += [
-            Column('kernel', 'wired', memory, 4),
-            Column('commit', 'commit', memory, 4),
-            Column('commit', '%lm' if wide else 'lm', 3 if wide else 2, 2, scalable=False),
-            Column('compress', 'comp', memory, 4),
+            Column('kernel', 'wired', 6, 4, wide=8),
+            Column('commit', 'commit', 6, 4, wide=8),
+            Column('commit', '%lm' if wide else 'lm', 2, 2,
+                   scalable=False, wide=3),
+            Column('compress', 'comp', 6, 4, wide=8),
             Column('compress', 'cmp', 4, 4),
             Column('compress', 'dcmp', 4, 4),
-            Column('events', 'flt', system, 4),
-            Column('events', 'sc', system, 4),
+            Column('events', 'flt', 4, 4, wide=6),
+            Column('events', 'sc', 4, 4, wide=6),
             Column('pressure', 'lvl', 4, 4, scalable=False, text=True),
         ]
     if timestamp:
@@ -936,7 +999,7 @@ def wait_until(deadline):
     time.sleep(max(0.0, deadline - time.monotonic()))
 
 
-def run_vm(args, sampler):  # noqa
+def run_vm(args, sampler):
     columns = vm_columns(args.wide, args.active, args.timestamp, args.extended)
     unit = UNITS[args.unit]
     cur = sampler.sample()
@@ -944,7 +1007,7 @@ def run_vm(args, sampler):  # noqa
     if args.no_first:
         time.sleep(args.delay)
         prev, cur = cur, sampler.sample()
-    widths = shown_size = keep = None
+    widths = keep = last_size = None
     since_header = lines = 0
     deadline = time.monotonic()
     while True:
@@ -956,59 +1019,25 @@ def run_vm(args, sampler):  # noqa
             keep = supported(columns, [values])
             columns = pick(columns, keep)
         values = pick(values, keep)
-        size = terminal_size()
-        available, height = size
-
-        if widths is None:
-            # Compute natural column widths.
-            natural_widths = []
-            for idx, col in enumerate(columns):
-                max_data = max((len(plain(values[idx]))), 1)
-                if col.scalable:
-                    natural = max(col.preferred, col.minimum, len(col.name), max_data)
-                else:
-                    natural = max(col.minimum + len(col.name), max_data)
-                natural_widths.append(natural)
-            total_needed = sum(natural_widths) + len(columns) - 1
-            if available is not None and total_needed <= available:
-                # Data fits; lock these natural widths, no layout needed
-                candidate = natural_widths
-            else:
-                candidate = layout(columns, [values], available)
-        elif size != shown_size:
-            # Terminal resized.  Check if natural widths now fit.
-            natural_widths = []
-            for idx, col in enumerate(columns):
-                max_data = max((len(plain(values[idx]))), 1)
-                if col.scalable:
-                    natural = max(col.preferred, col.minimum, len(col.name), max_data)
-                else:
-                    natural = max(col.minimum + len(col.name), max_data)
-                natural_widths.append(natural)
-            total_needed = sum(natural_widths) + len(columns) - 1
-            if available is not None and total_needed <= available:
-                candidate = natural_widths
-            else:
-                candidate = layout(columns, [values], available)
-        elif available is not None and any(
-            len(format_cell(value, width, column, True)) > width
-            for column, width, value in zip(columns, widths, values, strict=True)
-        ):
-            # A value no longer fits even abbreviated (e.g. procs grew);
-            # re-layout so its column gets more room.
-            candidate = layout(columns, [values], available)
+        available, height = terminal_size()
+        # Keep the layout while every value still renders in it without
+        # overflow or precision loss; only a resize, a value that no longer
+        # fits, or a layout too wide for the terminal justifies a reflow.
+        if (widths is not None and (available, height) == last_size and
+                (available is None or sum(widths) <= available - len(columns) + 1) and
+                all(width >= floor_width(column, value)
+                    for column, width, value
+                    in zip(columns, widths, values, strict=True))):
+            candidate = widths
         else:
-            # No resize. Don't re-layout on every data change
-            candidate = list(widths)
+            candidate = column_widths(columns, values, available, args.wide)
+        last_size = available, height
+        changed = candidate != widths
         page_full = height is not None and since_header >= max(height - 2, 1)
-        if widths is None or (not args.one_header and (
-            size != shown_size or
-            any(new > old for new, old in zip(candidate, widths, strict=True)) or
-            page_full
-        )):
-            widths, shown_size = candidate, size
-            print(render_header(columns, widths))
+        if widths is None or (not args.one_header and (changed or page_full)):
+            print(render_header(columns, candidate))
             since_header = 0
+        widths = candidate
         print(render_row(columns, widths, values, available is not None), flush=True)
         since_header += 1
         lines += 1
