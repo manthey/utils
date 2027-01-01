@@ -719,6 +719,7 @@ delete_sandbox() {
     pkill -f "$AGENT_DIR/$vm" 2>/dev/null || true
     if [ -d "$AGENT_DIR/$vm" ]; then
         info "deleting $vm"
+        chmod -R a+w "$AGENT_DIR" || true
         rm -rf "$AGENT_DIR/$vm" || die "could not delete $AGENT_DIR/$vm"
     fi
 }
