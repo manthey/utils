@@ -74,8 +74,9 @@ EXTENDED FIELDS (-x)
            committed bytes), in --unit units.
     %lim   commit as a percentage of the commit limit. Windows refuses
            allocations at 100%; Linux exceeds it unless overcommit is strict.
-  Compress (macOS compressor; Linux zswap)
-    comp   Memory holding compressed pages, in --unit units.
+  Compress (macOS compressor; Linux zswap; Android zram without root)
+    comp   Memory holding compressed pages, in --unit units. Android:
+           zram memory used for compressed pages and metadata.
     cmp    Memory compressed (KiB/s).
     dcmp   Memory decompressed (KiB/s).
   Events (per second)
@@ -388,6 +389,25 @@ def read_proc(path):
     return values
 
 
+def block_stat(path):
+    """Read a /sys/block stat file: its fields as ints, None if unreadable."""
+    try:
+        with open(path) as handle:
+            return [int(field) for field in handle.read().split()]
+    except (OSError, ValueError):
+        return None
+
+
+def stat_paths(name):
+    """Where a block device's stat file may live; partitions sit under the disk."""
+    yield f'/sys/block/{name}/stat'
+    parent = name.rstrip('0123456789')
+    if parent.endswith('p'):
+        parent = parent[:-1]
+    if parent not in ('', name) and not parent.endswith(('-', 'p')):
+        yield f'/sys/block/{parent}/{name}/stat'
+
+
 def disk_traffic():
     try:
         counters = psutil.disk_io_counters()
@@ -471,6 +491,8 @@ class Sysinfo:
 
 
 class Sampler:
+    ZRAM_COUNT = 32
+
     def __init__(self):
         self.system = platform.system()
         if self.system == 'Android':
@@ -488,6 +510,9 @@ class Sampler:
                 self.sysinfo = None
             else:
                 self.boot = time.time() - self.sysinfo.read()[1]
+        # zram devices with a readable stat file; /sys/block cannot be listed.
+        self.zram = [f'zram{index}' for index in range(self.ZRAM_COUNT)
+                     if self.restricted and readable(f'/sys/block/zram{index}/stat')]
         self.pdh = None
         self.mac = None
         if self.system == 'Darwin':
@@ -664,6 +689,7 @@ class Sampler:
             except OSError:
                 pass
         meminfo = read_proc('/proc/meminfo')
+        read_kib, write_kib = self.zram_traffic()
 
         def size(key):
             return None if key not in meminfo else meminfo[key] * 1024
@@ -685,17 +711,72 @@ class Sampler:
             cache=None if cached is None else (cached + meminfo.get('SReclaimable', 0)) * 1024,
             active=size('Active:'),
             inactive=size('Inactive:'),
-            swap_in=None,
-            swap_out=None,
-            block_in=None,
-            block_out=None,
+            swap_in=read_kib,
+            swap_out=write_kib,
+            block_in=read_kib,
+            block_out=write_kib,
             interrupts=None,
             ctx_switches=None,
             forks=None,
             cpu={'us': None, 'sy': None, 'id': None, 'wa': None, 'st': None, 'total': 0.0},
             committed=size('Committed_AS:'),
             commit_limit=size('CommitLimit:'),
+            compressed=self.zram_compressed(),
         )
+
+    def zram_traffic(self):
+        """Cumulative zram swap traffic: (read KiB, write KiB), or (None, None)."""
+        read_kib = write_kib = None
+        for name in self.zram:
+            fields = block_stat(f'/sys/block/{name}/stat')
+            if not fields or len(fields) <= 9:
+                continue
+            read_kib = (read_kib or 0) + fields[2] // 2
+            write_kib = (write_kib or 0) + fields[6] // 2
+        return read_kib, write_kib
+
+    def zram_compressed(self):
+        """RAM zram uses for compressed pages and metadata, in bytes."""
+        for name in self.zram:
+            fields = block_stat(f'/sys/block/{name}/mm_stat')
+            if fields and len(fields) > 2:
+                return fields[2]  # mem_used_total
+        meminfo = read_proc('/proc/meminfo')
+        return None if 'zram0:' not in meminfo else meminfo['zram0:'] * 1024
+
+    def sysfs_disk_rows(self):
+        """Disk rows from /sys/block, for systems that hide it from listing."""
+        names = list(self.zram)
+        try:
+            with open('/proc/self/mountinfo') as handle:
+                for line in handle:
+                    fields = line.split()
+                    if '-' in fields:
+                        name = os.path.basename(fields[fields.index('-') + 2])
+                        if name and name not in names:
+                            names.append(name)
+        except OSError:
+            pass
+        rows = []
+        for name in names:
+            fields = next((found for found in (block_stat(path) for path in stat_paths(name))
+                           if found and len(found) > 9), None)
+            if fields is None:
+                continue
+            rows.append([
+                name,
+                fields[0],
+                fields[1],
+                fields[2],
+                fields[3],
+                fields[4],
+                fields[5],
+                fields[6],
+                fields[7],
+                fields[8],
+                fields[9] // 1000,
+            ])
+        return rows
 
     def swap_memory(self):
         """Swap totals; /proc/vmstat is hidden on Android."""
@@ -1061,11 +1142,13 @@ def disk_columns():
     return columns
 
 
-def disk_rows():
+def disk_rows(sampler=None):
     try:
         counters = psutil.disk_io_counters(perdisk=True) or {}
     except (OSError, RuntimeError):
         counters = {}
+    if not counters and sampler is not None:
+        return sampler.sysfs_disk_rows()
     rows = []
     for name, disk in sorted(counters.items()):
         busy = getattr(disk, 'busy_time', None)
@@ -1085,13 +1168,13 @@ def disk_rows():
     return rows
 
 
-def run_disk(args):
+def run_disk(args, sampler):
     columns = disk_columns()
     keep = None
     lines = 0
     deadline = time.monotonic()
     while True:
-        rows = disk_rows()
+        rows = disk_rows(sampler)
         if keep is None and rows:
             keep = supported(columns, rows)
             columns = pick(columns, keep)
@@ -1170,6 +1253,13 @@ def print_stats(args, sampler):
         (cur.syscalls, 'system calls'),
         (cur.pressure, 'memory pressure level'),
     ]
+    if sampler.restricted:
+        shown = {'MemTotal:', 'MemFree:', 'Buffers:', 'Cached:', 'SReclaimable:',
+                 'Active:', 'Inactive:', 'SwapTotal:', 'SwapFree:',
+                 'Committed_AS:', 'CommitLimit:'}
+        entries += [(value // unit, key.rstrip(':'))
+                    for key, value in read_proc('/proc/meminfo').items()
+                    if key not in shown]
     for value, label in entries:
         if value is not None:
             print(f'{value:>13} {label}')
@@ -1230,7 +1320,7 @@ def main(argv=None):
         if args.stats:
             print_stats(args, sampler)
         elif args.disk:
-            run_disk(args)
+            run_disk(args, sampler)
         else:
             run_vm(args, sampler)
     except KeyboardInterrupt:
