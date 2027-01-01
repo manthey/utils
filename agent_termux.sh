@@ -719,7 +719,7 @@ delete_sandbox() {
     pkill -f "$AGENT_DIR/$vm" 2>/dev/null || true
     if [ -d "$AGENT_DIR/$vm" ]; then
         info "deleting $vm"
-        chmod -R a+w "$AGENT_DIR/$vm" || true
+        chmod -R a+w "$AGENT_DIR/$vm" 2> /dev/null|| true
         rm -rf "$AGENT_DIR/$vm" || die "could not delete $AGENT_DIR/$vm"
     fi
 }
@@ -829,9 +829,10 @@ provision)
     launch_proot "$BASE_NAME" -c '
         printf "N\\n" | pkg install -y git openssh fd ripgrep uv python python-psutil \
             bash-completion bc file gdb hyperfine parallel strace sqlite \
-            tree vim xxd zip zstd &&
+            tree vim xxd zip zstd rust &&
         git config --global user.name "Container" &&
         git config --global user.email "container@example.com" &&
+        pip install pre-commit maturin &&
         bash ~/install_pi.sh &&
         { grep -qF "export SKIP=" "$PREFIX/etc/bash.bashrc" ||
             printf "%s\n" "# pre-commit hooks without Android wheels" \
