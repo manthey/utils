@@ -172,6 +172,20 @@ def rate_limited_call(func, max_retries=8, base_delay=5):
     raise Exception(msg)
 
 
+def parse_context_size(text: str) -> int:
+    text = text.strip().lower().replace('_', '').replace(',', '')
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([km]?)', text)
+    if not match:
+        msg = f'invalid context size: {text!r}'
+        raise ValueError(msg)
+    value = float(match.group(1))
+    if match.group(2) == 'k':
+        value *= 1024
+    elif match.group(2) == 'm':
+        value *= 1024 * 1024
+    return int(value)
+
+
 def extract_quantization(filename: str) -> str:
     filename_normalized = filename.upper().replace('-', '_')
     for quant in QUANT_PRIORITY_BITS:
@@ -1339,13 +1353,18 @@ def main():  # noqa
         help='Ollama server address (default: 127.0.0.1:11434 or OLLAMA_HOST env var)',
     )
     parser.add_argument(
-        '--context-memory', '-c', type=int, default=32768,
-        help='Context size to use when estimating memory burden (default: 32768)',
+        '--context-memory', '-c', default='32768',
+        help='Context size to use when estimating memory burden '
+             '(default: 32768, suffixes like 32k or 1m accepted)',
     )
     parser.add_argument(
         '-x', '--context-limit', type=float, default=None,
         help='Use context memory as the measure for choosing models',
     )
+    parser.add_argument(
+        '--min-context', '--mc', dest='min_context', default=None,
+        help='Minimum model context size to include (e.g. 32768, 32k, 1m); '
+             'models with unknown context size are excluded')
     parser.add_argument(
         '-q', '--quants', '--prefer-quants', dest='prefer_quants', default=None,
         help='Comma-separated quantizations to prefer per model, in order '
@@ -1360,6 +1379,16 @@ def main():  # noqa
         if unknown:
             print(f'Warning: unknown quantization(s) ignored: {", ".join(unknown)}')
         preferred_quants = [q for q in preferred_quants if q in QUANT_PRIORITY_BITS] or None
+    try:
+        args.context_memory = parse_context_size(args.context_memory)
+    except ValueError as e:
+        parser.error(str(e))
+    min_context = None
+    if args.min_context:
+        try:
+            min_context = parse_context_size(args.min_context)
+        except ValueError as e:
+            parser.error(str(e))
     before = dateutil.parser.parse(args.before).astimezone(
         datetime.timezone.utc) if args.before else None
     after = dateutil.parser.parse(args.after).astimezone(
@@ -1457,6 +1486,8 @@ def main():  # noqa
                 continue
             filtered.append(m)
         models = filtered
+    if min_context is not None:
+        models = [m for m in models if m.context_size and m.context_size >= min_context]
     models.sort(key=lambda m: (
         -m.size_gb if args.context_limit is None else (-m.memory_burden_gb or 0),
         -m.size_gb, m.repo_id))
