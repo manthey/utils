@@ -599,7 +599,7 @@ def chat_completion(
         # the parent ('missing 2 required keyword-only arguments: response
         # and body'). Treat this like a model that does not accept a
         # reasoning parameter and retry without it.
-        if (reasoning_effort is None or 'APIStatusError.__init__() missing 2 '
+        if (reasoning_effort != 'none' or 'APIStatusError.__init__() missing 2 '
                 'required keyword-only arguments' not in str(exc)):
             raise
     return chat_completion_request(
